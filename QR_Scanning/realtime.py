@@ -17,11 +17,11 @@ import numpy as np
 
 if __package__:
     from .scanner import QRScanner, create_detector, tile_regions
-    from .tracking import TRACK_TTL, roi_rect
+    from .tracking import TRACK_TTL, has_veiling_glare, roi_rect
     from .pipeline import replace_latest, _attach_shm
 else:
     from scanner import QRScanner, create_detector, tile_regions
-    from tracking import TRACK_TTL, roi_rect
+    from tracking import TRACK_TTL, has_veiling_glare, roi_rect
     from pipeline import replace_latest, _attach_shm
 
 
@@ -180,6 +180,7 @@ class RecoveryScanner:
         self.job += 1
         if self.shape != gray.shape:
             self.shape, self.cursor = gray.shape, 0
+            self.retry = None
             grids = [tile_regions(gray.shape, edge) for edge in (384, 192)]
             self.tiles = list(dict.fromkeys(region for i in range(max(map(len, grids)))
                                            for grid in grids for region in grid[i:i+1]))
@@ -266,14 +267,14 @@ class RecoveryScanner:
                 track.crops.append(crop)
                 if time.perf_counter()-began >= tracker.budget:
                     break
-        if not found and recipe is None and kind != 'overview':
+        if not found and recipe is None and kind != 'overview' and self.retry is None:
             track = tracker._associate(corners, stamp)
             if kind == 'candidate':
                 track.crops.append(roi)
             recipes = ['wechat', 'crop-up', 'rectify']
             if self.engine.lighting:
                 recipes += ['clahe', 'glare', 'shadow', 'sharpen', 'adaptive']
-                if float(roi.mean()) > 170:
+                if has_veiling_glare(roi):
                     recipes.remove('glare')
                     recipes.insert(0, 'glare')
             if kind == 'candidate' and len(track.crops) >= 2:

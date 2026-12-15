@@ -57,6 +57,13 @@ class LinuxCameraTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'silently'):
             linux_camera.choose_mode(profile, 1280, 720, 30)
 
+    def test_auto_resolution_uses_the_largest_native_mode_within_limits(self):
+        profile = {'modes': linux_camera.parse_modes(FORMATS)}
+        mode = linux_camera.choose_mode(profile, 1280, 720, 30, auto_resolution=True)
+        self.assertEqual((mode['width'], mode['height'], mode['fourcc']), (640, 480, 'YUYV'))
+        exact = linux_camera.choose_mode(profile, 1920, 1080, 30, auto_resolution=True)
+        self.assertEqual((exact['width'], exact['height']), (1920, 1080))
+
     def test_linux_control_aliases_units_and_readback(self):
         controls = linux_camera.parse_controls(CONTROLS)
         self.assertEqual(controls['exposure_auto']['menu'][1], 'Manual Mode')
@@ -249,6 +256,21 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'after 2 restarts'):
                 capture.read()
         self.assertEqual(capture.restart_count, 2)
+
+    def test_camera_discovery_tries_candidates_before_using_restart_budget(self):
+        capture = pipeline.ProcessCapture({'device': '/dev/video0'}, retries=0)
+        capture.candidates = ['/dev/video2', '/dev/video4']
+        image = np.zeros((12, 20), np.uint8)
+        channel = Mock()
+        channel.get.side_effect = [queue.Empty, queue.Empty, ('frame', image, 1., None, None, {})]
+        channel.get_nowait.side_effect = queue.Empty
+        capture.channel = channel
+        with patch.object(capture, '_close'), patch.object(capture, '_start') as start:
+            frame, _, _ = capture.read()
+        self.assertIs(frame, image)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(capture.options['device'], '/dev/video4')
+        self.assertEqual(capture.restart_count, 0)
 
     def test_output_emits_only_confirmed_payloads_and_drains(self):
         stream = io.StringIO()

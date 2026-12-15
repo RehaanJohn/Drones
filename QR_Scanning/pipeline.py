@@ -97,6 +97,8 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
         if not cap.isOpened():
             raise RuntimeError('Could not open ' + profile['device'])
         profile = linux_camera.configure(cap, profile, options)
+        mode = profile['selected_mode']
+        expected_size = mode['width'], mode['height']
         profile['runtime'] = runtime_inventory()
         gray_mode = bool(options.get('gray_capture')) and _enable_gray_capture(cap)
         if options.get('gray_capture'):
@@ -126,8 +128,8 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
                 continue
             failures = 0
             height, width = frame.shape[:2]
-            if (width, height) != (options['width'], options['height']):
-                raise RuntimeError(f'Camera delivered {width}x{height}, requested {options["width"]}x{options["height"]}; '
+            if (width, height) != expected_size:
+                raise RuntimeError(f'Camera delivered {width}x{height}, selected {mode["width"]}x{mode["height"]}; '
                                    'select an advertised mode explicitly')
             count += 1
             profile['actual_size'] = [width, height]
@@ -331,11 +333,16 @@ class ProcessCapture:
                 return frame, (time.monotonic() - stamp) * 1000, captured
             except (queue.Empty, RuntimeError) as exc:
                 self._close()
+                if self.candidates:
+                    failed = self.options['device']
+                    self.options['device'] = self.candidates.pop(0)
+                    print(f'Camera {failed} unavailable ({exc or "frame timeout"}). '
+                          f'Trying {self.options["device"]}.', file=sys.stderr, flush=True)
+                    self._start()
+                    continue
                 if self.restart_count >= self.retries:
                     raise RuntimeError(f'Camera unavailable after {self.retries} restarts: {exc or "frame timeout"}') from exc
                 self.restart_count += 1
-                if self.candidates:
-                    self.options['device'] = self.candidates.pop(0)
                 print(f'Camera retry {self.restart_count}/{self.retries}: {exc or "frame timeout"}', file=sys.stderr, flush=True)
                 self._start()
 

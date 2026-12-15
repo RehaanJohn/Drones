@@ -167,6 +167,19 @@ Linux discovery prefers stable `/dev/v4l/by-id/` paths. Pin the actual RGB endpo
 reported by discovery with `--device PATH`. An explicit `--camera 0` selects
 `/dev/video0`; raw node numbers may change after reconnection.
 
+For a live preview in a terminal on the Pi desktop with automatic camera and
+resolution selection, run from the repository root with the virtual environment active:
+
+```bash
+python -u QR_Scanning/scanner.py --competition --preview --diagnostics --auto-resolution
+```
+
+Leave out `--preview` for an SSH-only session. `--auto-resolution` uses 1920×1080
+when available and otherwise selects the largest advertised mode within the
+requested dimensions. Recovery is enabled by default. It prioritizes glare
+correction when part of a failed crop has bright, washed-out detail. Fully
+clipped pixels have no detail for the software to recover.
+
 V4L2 runs in a separate process: blocked open/read calls can be terminated after
 five seconds, with at most three restarts. Discovery can skip failed candidates;
 after selection, reconnects stay on that device. There is no CSI/Picamera2 dependency.

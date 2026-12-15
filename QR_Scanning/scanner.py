@@ -722,6 +722,8 @@ def make_parser():
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Append-only JSON Lines scan file")
     parser.add_argument("--width", type=int, default=1920, help="Requested native capture width")
     parser.add_argument("--height", type=int, default=1080, help="Requested native capture height")
+    parser.add_argument("--auto-resolution", action="store_true",
+                        help="Linux: allow the largest advertised native mode within the requested dimensions")
     parser.add_argument("--fps", type=float, default=30, help="Requested camera frame rate")
     parser.add_argument("--fourcc", help="Optional camera format, e.g. MJPG; default leaves driver selection")
     parser.add_argument("--auto-exposure", type=float, help="Raw backend-specific auto-exposure mode")
@@ -798,6 +800,8 @@ def main(argv=None):
         parser.error('Desktop --camera-test requires preview')
     if not linux and (args.device or args.inspect_camera or args.exposure_us or args.profile_dir or args.adaptive_exposure):
         parser.error('--device, --inspect-camera, --exposure-us and --profile-dir require Linux V4L2')
+    if args.auto_resolution and not linux:
+        parser.error('--auto-resolution requires Linux V4L2')
     if linux and (args.exposure is not None or args.auto_exposure is not None):
         parser.error('Use --exposure-us on Linux; raw backend exposure values are not portable')
     if linux and (args.camera_name or args.backend not in ('auto', 'v4l2')):
@@ -882,7 +886,7 @@ def main(argv=None):
                         preview_count += 1
                     height, width = frame.shape[:2]
                     if (width, height) != (args.width, args.height):
-                        if sys.platform != 'darwin':
+                        if sys.platform != 'darwin' and not args.auto_resolution:
                             raise RuntimeError(f'Camera delivered {width}x{height}, requested {args.width}x{args.height}. '
                                                'Select a supported resolution explicitly.')
                         if reported_mode != (width, height):

@@ -14,10 +14,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import scanner
 import tracking
 import pipeline
+import realtime
 from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    def test_glare_recovery_decodes_veiled_qr_from_native_pixels(self):
+        payload = 'GLARE-RECOVERY-01'
+        qr = cv2.QRCodeEncoder_create().encode(payload)
+        qr = cv2.copyMakeBorder(qr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+        qr = cv2.resize(qr, (96, 96), interpolation=cv2.INTER_NEAREST) / 255.
+        y, x = np.mgrid[:96, :96] / 96.
+        veil = .97 * np.exp(-((x - .65)**2 + (y - .45)**2) / (2 * .22**2))
+        roi = np.uint8(255 * (qr * (1 - veil) + veil))
+        restored = tracking.glare_recovery(roi, 21)
+        detector = cv2.QRCodeDetector()
+        raw = cv2.resize(roi, (192, 192), interpolation=cv2.INTER_CUBIC)
+        enhanced = cv2.resize(restored, (192, 192), interpolation=cv2.INTER_CUBIC)
+        self.assertTrue(tracking.has_veiling_glare(roi))
+        self.assertEqual(detector.detectAndDecode(raw)[0], '')
+        self.assertEqual(detector.detectAndDecode(enhanced)[0], payload)
+        clipped = np.full_like(roi, 255)
+        self.assertFalse(tracking.has_veiling_glare(clipped))
+        np.testing.assert_array_equal(tracking.glare_recovery(clipped, 21), clipped)
+
+    def test_local_glare_retry_survives_a_scheduled_tile(self):
+        engine = realtime.RecoveryScanner({})
+        image = np.full((192, 192), 80, np.uint8)
+        image[48:96, 48:96] = np.tile(np.repeat([175, 225], 2), (48, 12))
+        self.assertLess(image.mean(), 170)
+        engine.job = 2
+        with patch.object(engine.tracker.finder, 'find', return_value=[]), \
+                patch.object(engine.tracker, '_read', return_value=[]), \
+                patch.object(engine.tracker, '_run', return_value=[]) as run:
+            engine.observe(image, 1, 10)
+            engine.observe(np.zeros_like(image), 2, 10.05)
+            self.assertEqual(engine.last_stats['discovery_job'], 'tile')
+            engine.observe(np.zeros_like(image), 3, 10.1)
+        self.assertEqual(run.call_args.args[0], 'glare')
+        self.assertEqual(engine.last_source[1], 1)
+        np.testing.assert_array_equal(run.call_args.args[2], image)
+
     def test_five_real_codes_do_not_starve_fifth_detection(self):
         frame = np.full((1080, 1920), 180, np.uint8)
         expected = {f'CODE-{i}' for i in range(5)}

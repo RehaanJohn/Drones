@@ -96,14 +96,19 @@ def list_devices():
     return devices
 
 
-def choose_mode(profile, width, height, fps, fourcc=None):
-    modes = [m for m in profile['modes'] if m['width'] == width and m['height'] == height
-             and (not fourcc or m['fourcc'] == fourcc)]
-    if not modes:
+def choose_mode(profile, width, height, fps, fourcc=None, auto_resolution=False):
+    modes = [m for m in profile['modes'] if not fourcc or m['fourcc'] == fourcc]
+    exact = [m for m in modes if (m['width'], m['height']) == (width, height)]
+    if not exact and auto_resolution:
+        fitting = [m for m in modes if m['width'] <= width and m['height'] <= height]
+        if fitting:
+            largest = max(m['width'] * m['height'] for m in fitting)
+            exact = [m for m in fitting if m['width'] * m['height'] == largest]
+    if not exact:
         raise RuntimeError(f'No advertised {width}x{height} {fourcc or ""} mode; use --inspect-camera. '
                            'Resolution will not be silently reduced.')
     # Prefer a mode satisfying requested FPS; use MJPEG as the initial bandwidth-friendly format.
-    return min(modes, key=lambda m: (m['fps'] + .1 < fps, m['fourcc'] != 'MJPG', abs(m['fps'] - fps)))
+    return min(exact, key=lambda m: (m['fps'] + .1 < fps, m['fourcc'] != 'MJPG', abs(m['fps'] - fps)))
 
 
 def set_control(device, name, value, controls):
@@ -123,7 +128,8 @@ def set_control(device, name, value, controls):
 
 def configure(cap, profile, options):
     device = profile['device']
-    mode = choose_mode(profile, options['width'], options['height'], options['fps'], options.get('fourcc'))
+    mode = choose_mode(profile, options['width'], options['height'], options['fps'], options.get('fourcc'),
+                       auto_resolution=options.get('auto_resolution', False))
     for prop, value in ((cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*mode['fourcc'])),
                         (cv2.CAP_PROP_FRAME_WIDTH, mode['width']), (cv2.CAP_PROP_FRAME_HEIGHT, mode['height']),
                         (cv2.CAP_PROP_FPS, min(mode['fps'], options['fps']))):

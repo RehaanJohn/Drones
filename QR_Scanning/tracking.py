@@ -21,6 +21,18 @@ HEAVY = ('wechat', 'fuse', 'clahe', 'glare', 'shadow', 'sharpen', 'rectify', 'ad
 LIGHTING_RECIPES = frozenset(('clahe', 'glare', 'shadow', 'sharpen', 'adaptive'))
 
 
+def has_veiling_glare(gray):
+    """Find a bright, low-contrast patch with some signal left to recover."""
+    for row in np.array_split(gray[::2, ::2], 4):
+        for patch in np.array_split(row, 4, axis=1):
+            if patch.size < 16:
+                continue
+            low, high = np.percentile(patch, (10, 90))
+            if low >= 145 and high >= 200 and 5 <= high - low <= 80:
+                return True
+    return False
+
+
 def glare_recovery(image, modules=29):
     """Alternate ROI view for smooth additive veiling; cannot recover clipped cells."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -362,9 +374,6 @@ class TrackingDecoder:
         blurred = cv2.GaussianBlur(image, (0, 0), max(.8, self._ppm * scale * .25))
         return cv2.addWeighted(image, 1.8, blurred, -.8, 0)
 
-    def _glare(self, image, scale):
-        return glare_recovery(image, self.modules)
-
     def _adaptive(self, image, scale):
         block = max(15, int(round(self._ppm * scale * 8)) | 1)
         return cv2.adaptiveThreshold(image, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, 7)
@@ -426,8 +435,12 @@ class TrackingDecoder:
             for text, _ in self._read(warped):
                 return [(text, (corners - border) / s + offset)]
             return []
+        if name == 'glare':
+            # Estimate the veil on camera pixels before interpolation and decoder padding.
+            restored = glare_recovery(roi, self.modules)
+            return self._decode_roi(restored, offset, max(scale, 2.0), binarizers=self.binarizers)
         pre = {'clahe': self._clahe, 'shadow': self._shadow, 'sharpen': self._sharpen,
-               'adaptive': self._adaptive, 'glare': self._glare}[name]
+               'adaptive': self._adaptive}[name]
         return self._decode_roi(roi, offset, max(scale, 2.0), pre, self.binarizers if name == 'sharpen' else (None,))
 
     def _service(self, track, gray, frame_id, stamp, captured_at, deadline):
@@ -445,7 +458,7 @@ class TrackingDecoder:
         names = ['crop']
         if track.last_method in ('crop-up', *heavy):
             names.append(track.last_method)
-        if self.owner.lighting and float(roi.mean()) > 170 and track.fails % 3 == 0:
+        if self.owner.lighting and track.fails % 3 == 0 and has_veiling_glare(roi):
             names.append('glare')
         names += ['crop-up'] + [heavy[(track.rot + i) % len(heavy)] for i in range(self.heavy_per_visit)]
         for index, name in enumerate(dict.fromkeys(names)):

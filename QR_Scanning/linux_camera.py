@@ -171,9 +171,13 @@ def configure(cap, profile, options):
     return profile
 
 
-def exposure_step(control, current, mean, max_us=2000):
+def exposure_step(control, current, mean, max_us=2000, metrics=None):
     """Conservative QR-region adjustment, bounded by the calibrated motion ceiling."""
     factor = 1.2 if mean < 80 else .8 if mean > 180 else 1
+    # White QR cells naturally clip. Only accelerate the reduction when the ROI
+    # also lost contrast; clipping alone must not darken an otherwise readable QR.
+    if metrics and mean > 180 and metrics.get('contrast', 255) < 60 and metrics.get('bright_fraction', 0) > .15:
+        factor = .5
     step = max(1, control.get('step', 1))
     minimum = control.get('min', 1)
     maximum = min(control.get('max', current), max_us // 100)

@@ -17,8 +17,25 @@ import numpy as np
 TRACK_TTL = 0.75      # seconds a candidate survives without being localized or decoded
 MAX_TRACKS = 8
 ROI_PAD = 0.30        # padding around a candidate; doubles as the quiet zone for the decoder
-HEAVY = ('wechat', 'fuse', 'clahe', 'shadow', 'sharpen', 'rectify', 'adaptive')
-LIGHTING_RECIPES = frozenset(('clahe', 'shadow', 'sharpen', 'adaptive'))
+HEAVY = ('wechat', 'fuse', 'clahe', 'glare', 'shadow', 'sharpen', 'rectify', 'adaptive')
+LIGHTING_RECIPES = frozenset(('clahe', 'glare', 'shadow', 'sharpen', 'adaptive'))
+
+
+def glare_recovery(image, modules=29):
+    """Alternate ROI view for smooth additive veiling; cannot recover clipped cells."""
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    ppm = max(1., min(gray.shape)/(modules+8))
+    size = min(127, max(9, round(ppm*7) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    depth = cv2.subtract(background, gray)
+    if float(np.percentile(depth, 99)) < 4:
+        return gray.copy()  # Uniform clipping/noise contains no recoverable pattern.
+    # Local amplitude protects washed-out cells from stronger unlit-region contrast.
+    amplitude = cv2.dilate(depth, kernel)
+    amplitude = cv2.GaussianBlur(amplitude.astype(np.float32), (0, 0), max(1, ppm))
+    contrast = np.clip(depth.astype(np.float32)/np.maximum(amplitude, 8), 0, 1)
+    return np.uint8(np.rint(255*(1-contrast)))
 
 
 def quality(image, modules=29):
@@ -345,6 +362,9 @@ class TrackingDecoder:
         blurred = cv2.GaussianBlur(image, (0, 0), max(.8, self._ppm * scale * .25))
         return cv2.addWeighted(image, 1.8, blurred, -.8, 0)
 
+    def _glare(self, image, scale):
+        return glare_recovery(image, self.modules)
+
     def _adaptive(self, image, scale):
         block = max(15, int(round(self._ppm * scale * 8)) | 1)
         return cv2.adaptiveThreshold(image, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, 7)
@@ -407,7 +427,7 @@ class TrackingDecoder:
                 return [(text, (corners - border) / s + offset)]
             return []
         pre = {'clahe': self._clahe, 'shadow': self._shadow, 'sharpen': self._sharpen,
-               'adaptive': self._adaptive}[name]
+               'adaptive': self._adaptive, 'glare': self._glare}[name]
         return self._decode_roi(roi, offset, max(scale, 2.0), pre, self.binarizers if name == 'sharpen' else (None,))
 
     def _service(self, track, gray, frame_id, stamp, captured_at, deadline):
@@ -425,6 +445,8 @@ class TrackingDecoder:
         names = ['crop']
         if track.last_method in ('crop-up', *heavy):
             names.append(track.last_method)
+        if self.owner.lighting and float(roi.mean()) > 170 and track.fails % 3 == 0:
+            names.append('glare')
         names += ['crop-up'] + [heavy[(track.rot + i) % len(heavy)] for i in range(self.heavy_per_visit)]
         for index, name in enumerate(dict.fromkeys(names)):
             if index and time.perf_counter() >= deadline:

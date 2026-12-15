@@ -233,6 +233,7 @@ class RecoveryScanner:
         before = time.perf_counter()
         if recipe:
             track = tracker._associate(corners, stamp, refresh=False)
+            tracker._ppm = max(.5, min(roi.shape)/(tracker.modules+8))
             # Fusion only uses recent independently located crops, not arbitrary background tiles.
             found = tracker._run(recipe, track, roi, (x1, y1), 2.)
         else:
@@ -271,7 +272,10 @@ class RecoveryScanner:
                 track.crops.append(roi)
             recipes = ['wechat', 'crop-up', 'rectify']
             if self.engine.lighting:
-                recipes += ['clahe', 'shadow', 'sharpen', 'adaptive']
+                recipes += ['clahe', 'glare', 'shadow', 'sharpen', 'adaptive']
+                if float(roi.mean()) > 170:
+                    recipes.remove('glare')
+                    recipes.insert(0, 'glare')
             if kind == 'candidate' and len(track.crops) >= 2:
                 recipes.append('fuse')
             self.retry = (view, stamp, recipes[track.rot % len(recipes)])

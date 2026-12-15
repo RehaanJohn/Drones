@@ -336,12 +336,13 @@ class QRScanner(LegacyQRScanner):
 
 class ScanWriter:
     """Keep payloads intact, flush each scan, and suppress repeats per payload."""
-    def __init__(self, stream, cooldown=COOLDOWN_SECONDS, resolver=None):
+    def __init__(self, stream, cooldown=COOLDOWN_SECONDS, resolver=None, on_event=None):
         self.stream = stream
         self.cooldown = cooldown
         self.last_seen = {}
         self.resolver = resolver
         self.pending_context = {}
+        self.on_event = on_event
 
     def _write(self, record):
         self.stream.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -367,6 +368,10 @@ class ScanWriter:
         context = dict(observation or {})
         context.setdefault('result_monotonic', now)
         context.setdefault('capture_monotonic', now)
+        if self.on_event is not None:
+            self.on_event(dict(type='decoded', original_payload=payload,
+                               capture_monotonic=context['capture_monotonic'],
+                               status='resolving' if self.resolver is not None and is_web_url(payload) else 'decoded_only'))
         record = {
             "time": captured_at.isoformat(timespec="milliseconds"),
             "data": payload,
@@ -405,6 +410,9 @@ class ScanWriter:
                          timestamp_kind='read_complete_after_decompression'))
         self._print(captured_at, 'Result' if status == 'ok' else status,
                     result.get('content', result.get('error', 'Content unavailable')))
+        if self.on_event is not None:
+            self.on_event(dict(type='result', original_payload=payload, status=status,
+                               content=result.get('content'), error=result.get('error')))
 
     def _record_link(self, payload, captured_at, result):
         self._write({"type": "link_content", "time": captured_at.isoformat(timespec="milliseconds"),
@@ -830,6 +838,7 @@ def main(argv=None):
             source = MainThreadCapture(cap) if sys.platform == 'darwin' else LatestFrameCapture(cap)
             cap = None
         preview = None if args.no_preview else Preview()
+        feedback = _component('scan_feedback').ScanFeedback() if preview is not None else None
         if args.diagnostics and not args.competition and not args.gray_capture and not realtime:
             DiagnosticSession = _component('diagnostics').DiagnosticSession
             directory = (args.diagnostics_dir or (Path(__file__).resolve().parent / 'diagnostic_runs')) / datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -848,7 +857,7 @@ def main(argv=None):
               f'links={"enabled" if resolver is not None else "disabled"}, preview={preview is not None}',
               file=sys.stderr, flush=True)
         with args.output.open('a', encoding='utf-8') as stream:
-            writer = ScanWriter(stream, resolver=resolver)
+            writer = ScanWriter(stream, resolver=resolver, on_event=feedback.publish if feedback is not None else None)
             with source as capture, OutputWorker(writer, args.save_frames, args.log_observations) as output, worker as decoder:
                 decoder.result_sink = output.submit
                 history = FrameHistory()
@@ -865,7 +874,10 @@ def main(argv=None):
                         frame = diagnostic.prepare(frame, time.monotonic(), controls)
                     # Show diagnostics after consuming completed observations below.
                     if diagnostic is None and preview is not None:
-                        if not preview.show(_component('pipeline').live_overlay(frame, analysis)):
+                        display = _component('pipeline').live_overlay(frame, analysis)
+                        display = feedback.render(display, stats=dict(decoder.stats,
+                            delivered_fps=count/max(.001, time.monotonic()-started)))
+                        if not preview.show(display):
                             return 0
                         preview_count += 1
                     height, width = frame.shape[:2]
@@ -938,7 +950,8 @@ def main(argv=None):
                             output.submit([], (captured, frame))
                     if diagnostic is not None and preview is not None:
                         display_stats = dict(decoder.stats, delivered_fps=count / max(.001, now - started))
-                        if not preview.show(diagnostic.render(frame, display_stats, time.monotonic())):
+                        display = diagnostic.render(frame, display_stats, time.monotonic())
+                        if not preview.show(feedback.render(display, stats=display_stats)):
                             return 0
                         diagnostic.key(preview.last_key, decoder, time.monotonic())
     except KeyboardInterrupt:

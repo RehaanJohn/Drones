@@ -142,15 +142,17 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
             profile['capture_cpu_percent'] = 100 * (time.process_time() - cpu_started) / max(.001, end - started)
             if options.get('adaptive_exposure') and end >= next_control:
                 try:
-                    metric_time, mean = commands.get_nowait()
+                    metric_time, metrics = commands.get_nowait()
                 except queue.Empty:
                     pass
                 else:
                     applied = profile['applied_controls'].get('exposure_absolute', {})
                     if end - metric_time < .5 and applied.get('validated'):
                         controls = profile['controls']
+                        mean = metrics['mean'] if isinstance(metrics, dict) else metrics
                         value = linux_camera.exposure_step(controls['exposure_absolute'], applied['actual'], mean,
-                                                           options.get('max_exposure_us', 2000))
+                                                           options.get('max_exposure_us', 2000),
+                                                           metrics if isinstance(metrics, dict) else None)
                         if value != applied['actual']:
                             profile['applied_controls']['exposure_absolute'] = linux_camera.set_control(
                                 profile['device'], 'exposure_absolute', value, controls)
@@ -278,7 +280,7 @@ class ProcessCapture:
 
     def meter(self, observation):
         if self.commands is not None:
-            replace_latest(self.commands, (observation['capture_monotonic'], observation['quality']['mean']))
+            replace_latest(self.commands, (observation['capture_monotonic'], observation['quality']))
 
     def __enter__(self):
         if not self.options.get('device') and self.options.get('camera') is None:

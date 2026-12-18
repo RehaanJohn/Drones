@@ -17,11 +17,11 @@ import numpy as np
 
 if __package__:
     from .scanner import QRScanner, create_detector, tile_regions
-    from .tracking import TRACK_TTL, Track, has_veiling_glare, roi_rect
+    from .tracking import TRACK_TTL, Track, finder_pattern_regions, has_veiling_glare, rectified, roi_rect
     from .pipeline import replace_latest, _attach_shm
 else:
     from scanner import QRScanner, create_detector, tile_regions
-    from tracking import TRACK_TTL, Track, has_veiling_glare, roi_rect
+    from tracking import TRACK_TTL, Track, finder_pattern_regions, has_veiling_glare, rectified, roi_rect
     from pipeline import replace_latest, _attach_shm
 
 
@@ -84,6 +84,12 @@ def follow_region(previous, current, corners):
     return mapped
 
 
+def fast_track_priority(track):
+    """Favor small native regions when equally old tracks compete for a decode."""
+    extent = float(np.max(np.ptp(track.corners, axis=0)))
+    return track.last_service, not bool(track.payload_frames), extent > 160, -track.score
+
+
 class FastScanner:
     def __init__(self, options):
         self.engine = QRScanner(**scanner_options(options, fast=True))
@@ -106,9 +112,11 @@ class FastScanner:
         discovery_due = tracker.sequence % 3 == 1
         method_ms = {}
         if not discovery_due and self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
-            for track in sorted(tracker.tracks, key=lambda t: (t.last_service, -t.score)):
+            for track in sorted(tracker.tracks, key=fast_track_priority):
                 if usable and time.perf_counter()-started >= tracker.budget * .5:
                     break
+                if not track.payload_frames and np.max(np.ptp(track.corners, axis=0)) > 320:
+                    continue
                 mapped = follow_region(self.previous, gray, track.corners)
                 if mapped is not None:
                     track.corners = mapped
@@ -120,7 +128,7 @@ class FastScanner:
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
-        live = sorted((t for t in tracker.tracks if t.id in usable), key=lambda t: (t.last_service, -t.score))
+        live = sorted((t for t in tracker.tracks if t.id in usable), key=fast_track_priority)
         for index, track in enumerate(live):
             if index and time.perf_counter()-started >= tracker.budget:
                 break
@@ -131,6 +139,10 @@ class FastScanner:
             roi = np.ascontiguousarray(gray[y1:y2, x1:x2])
             track.last_service = tracker.sequence
             names = ['crop', 'crop-up'] if track.last_method != 'crop-up' else ['crop-up', 'crop']
+            if index == 0 and max(roi.shape) <= 128 and (track.fails % 3 == 0 or track.last_method == 'deblur'):
+                if self.engine.lighting:
+                    names.append('native-contrast')
+                names.append('deblur')
             found = []
             edge = max(1., float(np.min(np.linalg.norm(track.corners-np.roll(track.corners, -1, axis=0), axis=1))))
             scale = min(4., max(1., tracker.target_ppm*tracker.modules/edge))
@@ -145,11 +157,17 @@ class FastScanner:
                 method_ms[name] = method_ms.get(name, 0) + (time.perf_counter()-before)*1000
                 if found:
                     track.last_method = name
+                    track.fails = 0
                     for text, points in found:
                         tracker._record(text, points, 'fast/'+name, gray, frame_id, stamp, captured_at)
                     break
             if not found:
+                track.fails += 1
                 tracker._record('', track.corners, 'fast/tracked', gray, frame_id, stamp, captured_at)
+            else:
+                # Publish this valid payload promptly; oldest-service ordering
+                # gives other candidates their own turn on the next frame.
+                break
         # Keep easy crop decodes cheap (the successful path in Test 4.2/4.3).
         # Independently search the entire frame if the heuristic missed the code.
         if discovery_due and not any(o['payload'] for o in tracker.observations):
@@ -264,14 +282,44 @@ class RecoveryScanner:
         if recipe:
             track = self.retry_track
             self.retry_track = None
-            tracker._ppm = max(.5, min(roi.shape)/(tracker.modules+8))
+            edge = float(np.min(np.linalg.norm(track.corners - np.roll(track.corners, -1, axis=0), axis=1)))
+            tracker._ppm = max(.5, edge/tracker.modules)
+            scale = min(4., max(2., tracker.target_ppm/tracker._ppm))
             # Fusion only uses recent independently located crops, not arbitrary background tiles.
-            found = tracker._run(recipe, track, roi, (x1, y1), 2.)
+            found = tracker._run(recipe, track, roi, (x1, y1), scale)
         else:
             found = [(text, points+(x1, y1)) for text, points in tracker._read(roi, downscale=kind == 'overview')]
         method_ms[recipe or 'zxing'] = (time.perf_counter()-before)*1000
         for text, points in found:
             tracker._record(text, points, 'recovery/'+kind+'/'+(recipe or 'raw'), gray, frame_id, stamp, captured_at)
+        if kind == 'overview' and not found and self.model is None:
+            before = time.perf_counter()
+            for index, points in enumerate(finder_pattern_regions(gray, tracker.finder.max_candidates)):
+                if index and time.perf_counter()-began >= tracker.budget:
+                    break
+                rect = roi_rect(gray.shape, points)
+                if rect is None:
+                    continue
+                a, b, c, d = rect
+                crop = np.ascontiguousarray(gray[b:d, a:c])
+                track = tracker._associate(points, stamp)
+                edge = max(1., min(np.linalg.norm(points[1]-points[0]), np.linalg.norm(points[3]-points[0])))
+                scale = min(4., max(2., tracker.target_ppm*tracker.modules/edge))
+                decoded = tracker._decode_roi(crop, (a, b), 1.)
+                if not decoded:
+                    decoded = tracker._run('crop-up', track, crop, (a, b), scale)
+                if not decoded:
+                    warp = rectified(gray, points)
+                    if warp is not None:
+                        image = cv2.resize(warp, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                        decoded = [(text, points) for text, _ in tracker._read(image)]
+                if decoded:
+                    for text, quad in decoded:
+                        tracker._record(text, quad, 'recovery/finder-pattern', gray, frame_id, stamp, captured_at)
+                    found.extend(decoded)
+                else:
+                    tracker._record('', points, 'recovery/finder-pattern', gray, frame_id, stamp, captured_at)
+            method_ms['finder_patterns'] = (time.perf_counter()-before)*1000
         if kind == 'tile' and not found:
             # A single tile per job took over a minute to sweep in the Pi log.
             # Spend spare budget on native pixels before expensive recovery.
@@ -323,8 +371,12 @@ class RecoveryScanner:
                 track = Track(0, corners, stamp, rot=self.tile_rotation)
                 self.tile_rotation += 1
             recipes = ['wechat', 'crop-up', 'rectify']
+            if kind == 'candidate' and max(roi.shape) <= 160:
+                recipes = ['wechat', 'crop-up', 'deblur', 'rectify']
             if self.engine.lighting:
                 recipes += ['clahe', 'glare', 'shadow', 'sharpen', 'adaptive']
+                if kind == 'candidate' and max(roi.shape) <= 160:
+                    recipes.append('native-contrast')
                 if has_veiling_glare(roi):
                     recipes.remove('glare')
                     recipes.insert(0, 'glare')

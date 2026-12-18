@@ -16,6 +16,7 @@ def run(options, seconds=30, output=None, preview=False):
     profile = None
     first = None
     shown = 0
+    saved = False
     try:
         with ProcessCapture(options) as capture:
             while True:
@@ -27,6 +28,14 @@ def run(options, seconds=30, output=None, preview=False):
                 samples.append({key: profile.get(key) for key in (
                     'capture_count', 'acquisition_ms', 'jpeg_decode_ms', 'read_and_decompress_ms',
                     'shared_memory_write_ms', 'shared_memory_read_ms', 'queue_residence_ms')})
+                if options.get('save_frames') and not saved and now-first >= min(2., seconds):
+                    directory = Path(options['save_frames'])
+                    directory.mkdir(parents=True, exist_ok=True)
+                    path = directory / 'raw_camera.png'
+                    if not cv2.imwrite(str(path), frame):
+                        raise RuntimeError(f'Could not save {path}')
+                    print(f'Saved native camera frame to {path}', flush=True)
+                    saved = True
                 if preview:
                     cv2.imshow('QR capture benchmark - Q / Esc', live_overlay(frame))
                     shown += 1

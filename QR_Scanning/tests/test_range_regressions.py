@@ -19,6 +19,53 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    def test_small_track_does_not_merge_with_large_overlapping_texture(self):
+        engine = realtime.FastScanner({})
+        small = np.float32([[100,100], [140,100], [140,140], [100,140]])
+        large = np.float32([[0,0], [300,0], [300,300], [0,300]])
+        first = engine.tracker._associate(small, 1)
+        second = engine.tracker._associate(large, 1)
+        self.assertNotEqual(first.id, second.id)
+        np.testing.assert_array_equal(first.corners, small)
+        self.assertLess(realtime.fast_track_priority(first), realtime.fast_track_priority(second))
+
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for native deblur regression')
+    def test_fast_decoder_recovers_small_motion_blurred_symbol(self):
+        _, frame, expected, details = next(c for c in synthetic_cases() if c[0] == '41px_motion')
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        original = gray.copy()
+        engine = realtime.FastScanner({'qr_modules': details['modules'], 'fast_budget_ms': 300})
+        observations = engine.observe(gray, 1, 1)
+        self.assertTrue(any(o['confirmed'] and o['payload'] in expected and o['method'] == 'fast/deblur'
+                            for o in observations))
+        np.testing.assert_array_equal(gray, original)
+
+    def test_finder_patterns_localize_small_qr_amid_large_texture_regions(self):
+        rng = np.random.default_rng(43)
+        image = np.full((1080, 1920), 140, np.uint8)
+        for x, y, width, height in ((15,10,620,550), (700,200,480,650), (1300,20,550,500), (40,650,500,380)):
+            texture = rng.integers(25, 230, (height//3, width//3), dtype=np.uint8)
+            image[y:y+height, x:x+width] = cv2.resize(texture, (width,height), interpolation=cv2.INTER_NEAREST)
+        payload = 'small-target'
+        qr = cv2.QRCodeEncoder_create().encode(payload)
+        ys, xs = np.where(qr == 0)
+        qr = cv2.copyMakeBorder(qr[ys.min():ys.max()+1, xs.min():xs.max()+1], 4,4,4,4,
+                                cv2.BORDER_CONSTANT, value=255)
+        image[575:621, 1205:1251] = cv2.resize(qr, (46,46), interpolation=cv2.INTER_AREA)
+        center = np.array([1228,598])
+        self.assertTrue(any(np.linalg.norm(points.mean(axis=0)-center) < 30
+                            for points, _ in tracking.CandidateFinder().find(image)))
+        self.assertTrue(any(np.linalg.norm(points.mean(axis=0)-center) < 10
+                            for points in tracking.finder_pattern_regions(image)))
+        engine = realtime.RecoveryScanner({'budget_ms': 500, 'qr_modules': 21})
+        original_read = engine.tracker._read
+        def read(view, *args, **kwargs):
+            return [] if view.shape == image.shape else original_read(view, *args, **kwargs)
+        with patch.object(engine.tracker, '_read', side_effect=read):
+            observations = engine.observe(image, 1, 1)
+        self.assertTrue(any(o['confirmed'] and o['payload'] == payload and
+                            o['method'] == 'recovery/finder-pattern' for o in observations))
+
     def test_fast_full_frame_fallback_reads_nearby_rotated_code_without_candidates(self):
         engine = realtime.FastScanner({})
         payload = 'nearby-rotated'

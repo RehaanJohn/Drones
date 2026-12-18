@@ -230,6 +230,10 @@ adds NCNN proposals to the recovery process. Every fourth recovery job advances 
 independent 640/384/192-pixel overlapping tile search, using spare budget for up to
 five additional raw tiles. The fast worker periodically falls back to a full-frame
 decode when candidate crops fail. Original views precede corrections.
+Small candidates receive reserved localization slots and are decoded ahead of
+equally old large regions. The recovery worker can also identify the three nested
+QR finder patterns in clutter. Small failed crops get bounded native contrast and
+regularized blur recovery before enlargement.
 The fast process uses ZXing crops, bounded enlargement and checked optical flow;
 WeChat and lighting recovery run in the other process. A 33 ms fast budget and
 150 ms recovery budget are scheduling targets, not hard native-call deadlines.
@@ -326,6 +330,16 @@ a measured decode range. Upscaling cannot recover information lost to insufficie
 sampling, clipping, blur or obstruction.
 
 ## Record and replay field sequences
+
+For a native snapshot from the Pi at a measured test distance, run with the
+virtual environment active:
+
+```bash
+python -u scanner.py --camera-test --preview --gray-capture --auto-resolution --test-seconds 4 --save-frames field8m
+```
+
+Hold the target in view for the four-second capture. The command saves the
+untouched camera image after warm-up as `field8m/raw_camera.png`.
 
 Record lossless FFV1 video plus read-completion timestamps on the Pi:
 

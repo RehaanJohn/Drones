@@ -17,8 +17,8 @@ import numpy as np
 TRACK_TTL = 0.75      # seconds a candidate survives without being localized or decoded
 MAX_TRACKS = 8
 ROI_PAD = 0.30        # padding around a candidate; doubles as the quiet zone for the decoder
-HEAVY = ('wechat', 'fuse', 'clahe', 'glare', 'shadow', 'sharpen', 'rectify', 'adaptive')
-LIGHTING_RECIPES = frozenset(('clahe', 'glare', 'shadow', 'sharpen', 'adaptive'))
+HEAVY = ('wechat', 'deblur', 'fuse', 'clahe', 'glare', 'shadow', 'sharpen', 'rectify', 'adaptive')
+LIGHTING_RECIPES = frozenset(('clahe', 'native-contrast', 'glare', 'shadow', 'sharpen', 'adaptive'))
 
 
 def has_veiling_glare(gray):
@@ -48,6 +48,21 @@ def glare_recovery(image, modules=29):
     amplitude = cv2.GaussianBlur(amplitude.astype(np.float32), (0, 0), max(1, ppm))
     contrast = np.clip(depth.astype(np.float32)/np.maximum(amplitude, 8), 0, 1)
     return np.uint8(np.rint(255*(1-contrast)))
+
+
+def restore_blur(image, kernel, regularization=.015):
+    """Regularized inverse filter for a small native grayscale crop."""
+    padding = 12
+    padded = cv2.copyMakeBorder(image, padding, padding, padding, padding, cv2.BORDER_REPLICATE)
+    impulse = np.zeros(padded.shape, np.float32)
+    height, width = kernel.shape
+    impulse[:height, :width] = kernel
+    impulse = np.roll(impulse, (-(height//2), -(width//2)), axis=(0, 1))
+    transfer = np.fft.rfft2(impulse)
+    spectrum = np.fft.rfft2(padded.astype(np.float32))
+    restored = np.fft.irfft2(spectrum * transfer.conj() / (abs(transfer)**2 + regularization),
+                             s=padded.shape)
+    return np.uint8(np.clip(restored[padding:-padding, padding:-padding], 0, 255))
 
 
 def quality(image, modules=29):
@@ -132,6 +147,8 @@ class CandidateFinder:
         self.kernel = np.ones((3, 3), np.uint8)
 
     def find(self, gray):
+        if self.max_candidates == 0:
+            return []
         h, w = gray.shape[:2]
         bw, bh = max(1, w // self.block), max(1, h // self.block)
         gx = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
@@ -157,21 +174,27 @@ class CandidateFinder:
         min_blocks = max(2, self.min_px // self.block)
         limit = .9 * min(h, w)
         found = []
-        for i in sorted(range(1, count), key=lambda i: -stats[i, cv2.CC_STAT_AREA])[:16]:
+        # Reserve room for small symbols. Area-only sorting used to discard
+        # a distant QR whenever several large textured objects were present.
+        sums = np.bincount(labels.ravel(), weights=score.ravel(), minlength=count)
+        for i in range(1, count):
             x, y, cw, ch, area = (int(v) for v in stats[i])
             if cw < min_blocks or ch < min_blocks or not .4 <= cw / ch <= 2.5 or area < .3 * cw * ch:
                 continue
             if cw * sx > limit or ch * sy > limit:
                 continue
-            mean = cv2.mean(score, mask=(labels == i).astype(np.uint8))[0]
+            mean = sums[i]/area
             cx, cy = (x + cw / 2) * sx, (y + ch / 2) * sy
             half = max(cw * sx, ch * sy) / 2
             x1, y1 = max(0., cx - half), max(0., cy - half)
             x2, y2 = min(w - 1., cx + half), min(h - 1., cy + half)
             corners = np.float32([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
-            found.append((corners, float(mean * math.sqrt(area))))
+            found.append((corners, float(mean * math.sqrt(area)), max(cw*sx, ch*sy)))
         found.sort(key=lambda item: -item[1])
-        return [(self.refine(gray, corners), score) for corners, score in found[:self.max_candidates]]
+        small = [item for item in found if item[2] <= 160][:max(1, self.max_candidates//2)]
+        selected = (small + [item for item in found if all(item is not chosen for chosen in small)])[:self.max_candidates]
+        return [(self.refine(gray, corners) if size <= 320 else corners, score)
+                for corners, score, size in selected]
 
     def refine(self, gray, corners):
         """Tighten a coarse block-level box using native-resolution edge energy.
@@ -207,6 +230,79 @@ class CandidateFinder:
         return np.float32([[left, top], [right, top], [right, bottom], [left, bottom]])
 
 
+def finder_pattern_regions(gray, max_candidates=4):
+    """Propose small QR regions from three concentric finder patterns."""
+    binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                   cv2.THRESH_BINARY_INV, 31, 5)
+    contours, hierarchy = cv2.findContours(binary, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return []
+    hierarchy = hierarchy[0]
+    patterns = []
+    for index, contour in enumerate(contours):
+        child = hierarchy[index, 2]
+        inner = hierarchy[child, 2] if child >= 0 else -1
+        if inner < 0:
+            continue
+        x, y, width, height = cv2.boundingRect(contour)
+        if min(width, height) < 7 or max(width, height) > 140 or min(width, height)/max(width, height) < .5:
+            continue
+        area = cv2.contourArea(contour)
+        if area < 20:
+            continue
+        hole_ratio = cv2.contourArea(contours[child])/area
+        core_ratio = cv2.contourArea(contours[inner])/area
+        if not .13 < hole_ratio < .90 or not .025 < core_ratio < .7:
+            continue
+        center = np.float32([x+width/2, y+height/2])
+        ix, iy, iw, ih = cv2.boundingRect(contours[inner])
+        if abs(ix+iw/2-center[0]) > width*.25 or abs(iy+ih/2-center[1]) > height*.25:
+            continue
+        _, dimensions, _ = cv2.minAreaRect(contour)
+        size = max(1., min(dimensions)+1)
+        error = abs(hole_ratio-25/49) + abs(core_ratio-9/49)
+        patterns.append((center, size, error))
+    # Keep the most convincing concentric squares and bound triangle search in clutter.
+    patterns.sort(key=lambda item: item[2])
+    patterns = patterns[:64]
+    regions = []
+    for center, size, error in patterns:
+        neighbors = []
+        for other, other_size, other_error in patterns:
+            delta = other-center
+            length = float(np.linalg.norm(delta))
+            if 1.35*size <= length <= 25*size and .6 <= other_size/size <= 1.7:
+                neighbors.append((length, delta, other_size, other_error))
+        neighbors.sort(key=lambda item: item[0])
+        neighbors = neighbors[:12]
+        for index, (a, first, first_size, first_error) in enumerate(neighbors):
+            for b, second, second_size, second_error in neighbors[index+1:]:
+                if b/a > 1.65:
+                    break
+                u, v = first/a, second/b
+                angle_error = abs(float(u@v))
+                if angle_error > .35:
+                    continue
+                margin = (size+first_size+second_size)/6
+                origin = center-margin*(u+v)
+                horizontal = first+2*margin*u
+                vertical = second+2*margin*v
+                corners = np.float32([origin, origin+horizontal, origin+horizontal+vertical, origin+vertical])
+                score = error+first_error+second_error+angle_error+abs(a-b)/b
+                regions.append((score, corners))
+    regions.sort(key=lambda item: item[0])
+    selected = []
+    for _, corners in regions:
+        center = corners.mean(axis=0)
+        edge = min(np.linalg.norm(corners[1]-corners[0]), np.linalg.norm(corners[3]-corners[0]))
+        if any(np.linalg.norm(center-existing.mean(axis=0)) < edge*.25 for existing in selected):
+            continue
+        selected.append(corners)
+        if len(selected) >= max_candidates:
+            break
+    return selected
+
+
 @dataclass
 class Track:
     id: int
@@ -238,6 +334,7 @@ class TrackingDecoder:
         if zxing is not None and hasattr(zxing, 'Binarizer'):
             self.binarizers.append(zxing.Binarizer.GlobalHistogram)
         self.clahe = cv2.createCLAHE(2, (8, 8))
+        self.native_clahe = cv2.createCLAHE(3, (4, 4))
         self.tracks = []
         self.next_id = 1
         self.sequence = 0
@@ -263,7 +360,10 @@ class TrackingDecoder:
         best, best_distance = None, float('inf')
         for track in self.tracks:
             distance = float(np.linalg.norm(track.corners.mean(axis=0) - center))
-            reach = .6 * max(size, float(np.linalg.norm(track.corners[0] - track.corners[2])))
+            tracked_size = max(8., float(np.linalg.norm(track.corners[0] - track.corners[2])))
+            if max(size, tracked_size) > 3*min(size, tracked_size):
+                continue
+            reach = .6 * max(size, tracked_size)
             if distance < reach and distance < best_distance:
                 best, best_distance = track, distance
         if best is None:
@@ -333,12 +433,12 @@ class TrackingDecoder:
         return [(text, np.asarray(corners[i], np.float32).reshape(4, 2))
                 for i, text in enumerate(texts) if text and i < len(corners)]
 
-    def _prepare(self, roi, scale, prescaled=False):
+    def _prepare(self, roi, scale, prescaled=False, interpolation=cv2.INTER_CUBIC):
         """Upscale (cubic) and surround with a bright quiet zone. Returns (image, scale, border)."""
         if prescaled:
             image, scale = roi, scale
         elif scale > 1.01:
-            image = cv2.resize(roi, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            image = cv2.resize(roi, None, fx=scale, fy=scale, interpolation=interpolation)
         else:
             image, scale = roi, 1.0
         border = int(max(image.shape[:2]) * .06) + 4
@@ -350,8 +450,9 @@ class TrackingDecoder:
     def _map(found, offset, scale, border):
         return [(text, (pts - border) / scale + offset) for text, pts in found]
 
-    def _decode_roi(self, roi, offset, scale, pre=None, binarizers=(None,), prescaled=False):
-        image, scale, border = self._prepare(roi, scale, prescaled)
+    def _decode_roi(self, roi, offset, scale, pre=None, binarizers=(None,), prescaled=False,
+                    interpolation=cv2.INTER_CUBIC):
+        image, scale, border = self._prepare(roi, scale, prescaled, interpolation)
         if pre is not None:
             image = pre(image, scale)
         for binarizer in binarizers:
@@ -410,7 +511,34 @@ class TrackingDecoder:
         if name == 'crop':
             return self._decode_roi(roi, offset, 1.0)
         if name == 'crop-up':
-            return self._decode_roi(roi, offset, max(scale, 1.5), binarizers=self.binarizers)
+            first_scale = max(scale, 2.0 if max(roi.shape) <= 192 else 1.5)
+            found = self._decode_roi(roi, offset, first_scale, binarizers=self.binarizers)
+            if not found and max(roi.shape) <= 192:
+                # Sampling alignment changes with interpolation. A second
+                # bounded view helps symbols close to the pixel-size limit.
+                alternate = 3.0 if first_scale < 2.75 else 2.0
+                found = self._decode_roi(roi, offset, alternate, binarizers=self.binarizers)
+            return found
+        if name == 'deblur':
+            if max(roi.shape) > 160:
+                return []
+            gaussian = cv2.getGaussianKernel(5, .9)
+            kernels = (gaussian @ gaussian.T, np.ones((1, 5), np.float32)/5,
+                       np.ones((5, 1), np.float32)/5)
+            for kernel in kernels:
+                restored = restore_blur(roi, kernel)
+                found = self._decode_roi(restored, offset, 2., binarizers=self.binarizers)
+                if not found and max(roi.shape) <= 96:
+                    found = self._decode_roi(restored, offset, 4., binarizers=self.binarizers,
+                                             interpolation=cv2.INTER_LANCZOS4)
+                if found:
+                    return found
+            return []
+        if name == 'native-contrast':
+            if max(roi.shape) > 160:
+                return []
+            corrected = self.native_clahe.apply(roi)
+            return self._decode_roi(corrected, offset, max(3., min(scale, 4.)), binarizers=self.binarizers)
         if name == 'wechat':
             image, s, border = self._prepare(roi, 1.0)   # WeChat has its own super-resolution stage
             return self._map(self._read_wechat(image), offset, s, border)

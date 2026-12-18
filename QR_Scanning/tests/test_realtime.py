@@ -18,6 +18,7 @@ import pipeline
 import realtime
 import qualification
 import link_resolver
+import capture_benchmark
 
 
 def frame(payload='https://example.com/code', width=640, height=400):
@@ -148,6 +149,22 @@ class FastAndRecoveryTests(unittest.TestCase):
 
 
 class DeliveryAndTimingTests(unittest.TestCase):
+    def test_linux_capture_benchmark_saves_native_snapshot(self):
+        image = np.full((1080, 1920), 123, np.uint8)
+        capture = Mock(profile={})
+        capture.__enter__ = Mock(return_value=capture)
+        capture.__exit__ = Mock(return_value=False)
+        capture.read.return_value = (image, 0, None)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(capture_benchmark, 'ProcessCapture', return_value=capture), \
+                patch.object(capture_benchmark.time, 'monotonic', side_effect=[0., 2.1, 2.2, 2.3]), \
+                patch.object(capture_benchmark, 'runtime_inventory', return_value={}), \
+                patch.object(capture_benchmark, 'system_metrics', return_value={}), \
+                patch.object(cv2, 'imwrite', return_value=True) as save, patch('builtins.print'):
+            capture_benchmark.run({'save_frames': directory}, seconds=2.)
+        self.assertEqual(Path(save.call_args.args[0]).name, 'raw_camera.png')
+        self.assertIs(save.call_args.args[1], image)
+
     def test_url_final_event_contains_content_not_url_and_provenance(self):
         resolver = Mock()
         resolver.submit.return_value = []

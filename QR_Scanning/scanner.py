@@ -877,6 +877,13 @@ def main(argv=None):
                     if diagnostic is not None:
                         controls = preview.controls() if preview is not None else diagnostic.controls
                         frame = diagnostic.prepare(frame, time.monotonic(), controls)
+                    if diagnostic is None and preview is not None and not (linux and realtime):
+                        display = _component('pipeline').live_overlay(frame, analysis)
+                        display = feedback.render(display, stats=dict(decoder.stats,
+                            delivered_fps=count/max(.001, time.monotonic()-started)))
+                        if not preview.show(display):
+                            return 0
+                        preview_count += 1
                     height, width = frame.shape[:2]
                     if (width, height) != (args.width, args.height):
                         if sys.platform != 'darwin' and not args.auto_resolution:
@@ -945,17 +952,16 @@ def main(argv=None):
                             print('Diagnostics ' + json.dumps(stats), file=sys.stderr, flush=True)
                         if args.save_frames:
                             output.submit([], (captured, frame))
-                    if diagnostic is None and preview is not None and now >= next_preview:
+                    if linux and realtime and diagnostic is None and preview is not None and now >= next_preview:
                         # Keep expensive VNC display work out of the capture/submit path.
                         display = _component('pipeline').live_overlay(
-                            frame, analysis, max_width=960 if linux and realtime else None)
+                            frame, analysis, max_width=960)
                         display = feedback.render(display, stats=dict(decoder.stats,
                             delivered_fps=count/max(.001, time.monotonic()-started)))
                         if not preview.show(display):
                             return 0
                         preview_count += 1
-                        if linux and realtime:
-                            next_preview = time.monotonic() + .125
+                        next_preview = time.monotonic() + .125
                     if diagnostic is not None and preview is not None:
                         display_stats = dict(decoder.stats, delivered_fps=count / max(.001, now - started))
                         display = diagnostic.render(frame, display_stats, time.monotonic())

@@ -12,6 +12,48 @@ resolved-content event schema, architecture and field qualification procedure.
 
 ## Run
 
+### Two-digit hover mission on Raspberry Pi
+
+From inside `QR_Scanning` with the virtual environment active:
+
+```bash
+python -u scanner.py --flight --competition --preview --diagnostics --auto-resolution --image-defaults
+```
+
+Flight mode expects a directly encoded pair of ASCII digits. It preserves leading
+zeros, accepts whitespace between the digits, and publishes the normalized pair
+without performing HTTP requests. The default size estimate is a 21-module QR.
+The general scanner still accepts URLs and other text.
+
+Generate a high-error-correction Version 1 target, then print its square at about
+280 mm including the white border on A3:
+
+```bash
+python qualification.py target --payload 12 --output mission-12.png
+```
+
+To estimate the camera's horizontal FOV, photograph that target directly facing
+the camera near the image center from a measured distance, then analyze the
+native PNG saved by the camera test:
+
+```bash
+python -u scanner.py --camera-test --preview --gray-capture --auto-resolution --test-seconds 4 --save-frames calibration
+python qualification.py calibrate --image calibration/raw_camera.png --qr-width-mm 280 --distance-m 2
+```
+
+Use the measured horizontal FOV in the optical calculation for an 8 m altitude.
+The tilt is the angle between the ground normal and the line of sight to the QR.
+
+```bash
+python qualification.py optical --modules 21 --qr-width-mm 280 --altitude-m 8 --tilt-deg 30 --hfov 70
+python benchmark.py --flight --passes 12 --output benchmark_output/flight-hover.json
+```
+
+The example 70-degree FOV is illustrative. Desktop synthetic benchmark timings
+exclude USB capture, preview and hardware timing. For field replay, record
+`altitude_m: 8`, `stable_hover: true`, and measured `obliquity_deg` in each trial,
+then use `qualification.py replay ... --flight` for the two-second 8 m gate.
+
 Windows development (preview enabled by default):
 
 ```powershell

@@ -30,6 +30,15 @@ def frame(payload='https://example.com/code', width=640, height=400):
 
 
 class FastAndRecoveryTests(unittest.TestCase):
+    def test_flight_reads_two_digit_code_and_ignores_url(self):
+        image = frame('12')
+        engine = realtime.FastScanner({'flight': True, 'qr_modules': 21})
+        observations = engine.observe(image, 1, 1)
+        self.assertTrue(any(o['confirmed'] and o['payload'] == '12' for o in observations))
+        engine.reset()
+        observations = engine.observe(frame('https://example.com'), 2, 2)
+        self.assertFalse(any(o['confirmed'] for o in observations))
+
     def test_fast_decode_never_calls_wechat_and_uses_actual_payload(self):
         engine = realtime.FastScanner({})
         with patch.object(engine.engine.detector, 'detectAndDecode', side_effect=AssertionError('Heavy path in fast worker')):
@@ -149,6 +158,18 @@ class FastAndRecoveryTests(unittest.TestCase):
 
 
 class DeliveryAndTimingTests(unittest.TestCase):
+    def test_flight_writer_normalizes_two_digits_and_deduplicates(self):
+        output = io.StringIO()
+        writer = scanner.ScanWriter(output, flight=True)
+        with patch('builtins.print'):
+            self.assertTrue(writer.record('0 7'))
+            self.assertFalse(writer.record('07'))
+            self.assertFalse(writer.record('https://example.com'))
+            self.assertFalse(writer.record('123'))
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['content'], '07')
+        self.assertEqual(result['original_payload'], '0 7')
+
     def test_linux_capture_benchmark_saves_native_snapshot(self):
         image = np.full((1080, 1920), 123, np.uint8)
         capture = Mock(profile={})

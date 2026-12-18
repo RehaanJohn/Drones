@@ -65,6 +65,14 @@ def restore_blur(image, kernel, regularization=.015):
     return np.uint8(np.clip(restored[padding:-padding, padding:-padding], 0, 255))
 
 
+def mission_digits(text):
+    """Accept exactly two ASCII digits, optionally separated by whitespace."""
+    if not isinstance(text, str):
+        return None
+    value = ''.join(text.split())
+    return value if len(value) == 2 and all('0' <= char <= '9' for char in value) else None
+
+
 def quality(image, modules=29):
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     low, high = np.percentile(gray, (5, 95))
@@ -141,9 +149,10 @@ class CandidateFinder:
     one cheap crop decode, a true one gets all the decoding effort.
     """
 
-    def __init__(self, block=8, max_candidates=4, min_px=24, min_score=8.0):
+    def __init__(self, block=8, max_candidates=4, min_px=24, min_score=8.0, prefer_tiny=False):
         self.block, self.max_candidates = block, max_candidates
         self.min_px, self.min_score = min_px, min_score
+        self.prefer_tiny = prefer_tiny
         self.kernel = np.ones((3, 3), np.uint8)
 
     def find(self, gray):
@@ -191,6 +200,8 @@ class CandidateFinder:
             corners = np.float32([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
             found.append((corners, float(mean * math.sqrt(area)), max(cw*sx, ch*sy)))
         found.sort(key=lambda item: -item[1])
+        if self.prefer_tiny:
+            found.sort(key=lambda item: item[2] > 96)
         small = [item for item in found if item[2] <= 160][:max(1, self.max_candidates//2)]
         selected = (small + [item for item in found if all(item is not chosen for chosen in small)])[:self.max_candidates]
         return [(self.refine(gray, corners) if size <= 320 else corners, score)
@@ -320,16 +331,19 @@ class Track:
 
 class TrackingDecoder:
     def __init__(self, owner, zxing, crop, tiles, budget_ms=150, modules=29, confirm_frames=1,
-                 invert=False, max_candidates=4, discovery_every=3, target_ppm=5.0, heavy_per_visit=2):
+                 invert=False, max_candidates=4, discovery_every=3, target_ppm=5.0, heavy_per_visit=2,
+                 flight=False):
         self.owner, self.zxing, self.crop, self.tiles = owner, zxing, crop, tiles
         self.budget = budget_ms / 1000
         self.modules = modules
         self.confirm_frames = max(1, confirm_frames)
+        self.flight = flight
         self.invert = invert
         self.discovery_every = max(1, discovery_every)
         self.target_ppm = target_ppm
         self.heavy_per_visit = heavy_per_visit
-        self.finder = CandidateFinder(max_candidates=max_candidates)
+        self.finder = CandidateFinder(max_candidates=max_candidates, prefer_tiny=flight,
+                                      min_px=16 if flight else 24)
         self.binarizers = [None]
         if zxing is not None and hasattr(zxing, 'Binarizer'):
             self.binarizers.append(zxing.Binarizer.GlobalHistogram)
@@ -418,12 +432,14 @@ class TrackingDecoder:
             for result in self.zxing.read_barcodes(np.ascontiguousarray(image), **options):
                 if not result.valid or not result.text:
                     continue
+                if self.flight and mission_digits(result.text) is None:
+                    continue
                 p = result.position
                 found.append((result.text, np.float32([[q.x, q.y] for q in
                                                        (p.top_left, p.top_right, p.bottom_right, p.bottom_left)])))
             return found
         text, points, _ = self.owner.qr.detectAndDecode(image)
-        if text and points is not None:
+        if text and points is not None and (not self.flight or mission_digits(text) is not None):
             return [(text, points.reshape(-1, 2)[:4].astype(np.float32))]
         return []
 
@@ -431,7 +447,8 @@ class TrackingDecoder:
         self.owner.detector.setScaleFactor(scale)
         texts, corners = self.owner.detector.detectAndDecode(image)
         return [(text, np.asarray(corners[i], np.float32).reshape(4, 2))
-                for i, text in enumerate(texts) if text and i < len(corners)]
+                for i, text in enumerate(texts) if text and i < len(corners)
+                and (not self.flight or mission_digits(text) is not None)]
 
     def _prepare(self, roi, scale, prescaled=False, interpolation=cv2.INTER_CUBIC):
         """Upscale (cubic) and surround with a bright quiet zone. Returns (image, scale, border)."""
@@ -525,6 +542,9 @@ class TrackingDecoder:
             gaussian = cv2.getGaussianKernel(5, .9)
             kernels = (gaussian @ gaussian.T, np.ones((1, 5), np.float32)/5,
                        np.ones((5, 1), np.float32)/5)
+            if self.flight and max(roi.shape) <= 96:
+                # Residual hover motion often smears only a few native pixels.
+                kernels = (np.ones((1, 3), np.float32)/3, np.ones((3, 1), np.float32)/3) + kernels
             for kernel in kernels:
                 restored = restore_blur(roi, kernel)
                 found = self._decode_roi(restored, offset, 2., binarizers=self.binarizers)

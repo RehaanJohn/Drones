@@ -336,13 +336,14 @@ class QRScanner(LegacyQRScanner):
 
 class ScanWriter:
     """Keep payloads intact, flush each scan, and suppress repeats per payload."""
-    def __init__(self, stream, cooldown=COOLDOWN_SECONDS, resolver=None, on_event=None):
+    def __init__(self, stream, cooldown=COOLDOWN_SECONDS, resolver=None, on_event=None, flight=False):
         self.stream = stream
         self.cooldown = cooldown
         self.last_seen = {}
         self.resolver = resolver
         self.pending_context = {}
         self.on_event = on_event
+        self.flight = flight
 
     def _write(self, record):
         self.stream.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -357,12 +358,15 @@ class ScanWriter:
     def record(self, payload, captured_at=None, observation=None):
         if not payload:
             return False
+        content = _component('tracking').mission_digits(payload) if self.flight else payload
+        if content is None:
+            return False
         now = time.monotonic()
         self.last_seen = {
             text: seen for text, seen in self.last_seen.items()
             if now - seen < self.cooldown
         }
-        if payload in self.last_seen:
+        if content in self.last_seen:
             return False
         captured_at = captured_at or datetime.datetime.now().astimezone()
         context = dict(observation or {})
@@ -376,8 +380,8 @@ class ScanWriter:
             "time": captured_at.isoformat(timespec="milliseconds"),
             "data": payload,
         }
-        self.last_seen[payload] = now
-        if self.resolver is not None and is_web_url(payload):
+        self.last_seen[content] = now
+        if not self.flight and self.resolver is not None and is_web_url(payload):
             self._write(dict(record, type='decoded', schema_version=2, status='resolving',
                              frame_id=context.get('frame_id')))
             self._print(captured_at, 'Resolving', payload)
@@ -385,8 +389,8 @@ class ScanWriter:
             for result in self.resolver.submit(payload, captured_at):
                 self._record_link(*result)
         else:
-            self._final_result(payload, captured_at, {'content': payload}, context,
-                               status='decoded_only' if is_web_url(payload) else 'ok', now=now)
+            self._final_result(payload, captured_at, {'content': content}, context,
+                               status='decoded_only' if not self.flight and is_web_url(payload) else 'ok', now=now)
         return True
 
     def _final_result(self, payload, captured_at, result, context, status=None, now=None):
@@ -699,6 +703,8 @@ def make_parser():
     parser.add_argument('--pipeline', choices=('auto', 'current', 'realtime'), default='auto',
                         help='auto uses separate fast/recovery processes on Linux; current retains baseline')
     parser.add_argument('--localizer', choices=('heuristic', 'hybrid'), default='heuristic')
+    parser.add_argument('--flight', action='store_true',
+                        help='Two-digit ground QR mode: Version 1 estimate, native acquisition, direct result without HTTP')
     parser.add_argument('--fast-budget-ms', type=float, default=33, help='Fast crop scheduling target, not a native-call timeout')
     parser.add_argument('--ncnn-confidence', type=float, default=.6)
     parser.add_argument('--ncnn-threads', type=int, default=1)
@@ -706,7 +712,7 @@ def make_parser():
     parser.add_argument("--adaptive-exposure", action="store_true", help="Opt in to bounded candidate-metered Linux exposure control")
     parser.add_argument("--max-exposure-us", type=int, default=2000, help="Motion-calibrated exposure ceiling for adaptive control")
     parser.add_argument("--budget-ms", type=float, default=150, help="Decoder scheduling budget; native calls may overrun")
-    parser.add_argument("--qr-modules", type=int, default=29, help="Actual QR symbol modules per side (without quiet zone); default estimate 29")
+    parser.add_argument("--qr-modules", type=int, default=None, help="Actual symbol modules without quiet zone; default 21 in flight mode, otherwise 29")
     parser.add_argument("--confirm-frames", type=int, default=1, help="Distinct frames that must agree before a payload is reported. QR error correction already validates a decode, so 1 maximizes range; use 2 to demand repetition")
     parser.add_argument("--max-candidates", type=int, default=4, help="Localizer candidates examined per frame")
     parser.add_argument("--target-ppm", type=float, default=5.0, help="Pixels per module that small candidates are upscaled toward before decoding")
@@ -731,6 +737,8 @@ def make_parser():
     parser.add_argument("--autofocus", type=int, choices=(0, 1), help="Enable/disable autofocus if supported")
     parser.add_argument("--focus", type=float, help="Raw manual focus value; use --autofocus 0")
     parser.add_argument("--gain", type=float, help="Raw camera gain value")
+    parser.add_argument("--image-defaults", action="store_true",
+                        help="Linux: restore advertised brightness, contrast, gamma, saturation and sharpness defaults")
     parser.add_argument("--tile-size", type=int, default=640, help="Native-resolution tile edge (>=128)")
     parser.add_argument("--tiles-per-frame", type=int, default=2, help="Rolling tiles per discovery pass; 0 disables tile discovery")
     parser.add_argument("--interval", type=float, default=0, help="Minimum seconds between scan starts; default processes fresh frames immediately")
@@ -759,6 +767,10 @@ def main(argv=None):
         import linux_camera
     parser = make_parser()
     args = parser.parse_args(argv)
+    if args.qr_modules is None:
+        args.qr_modules = 21 if args.flight else 29
+    if args.flight:
+        args.no_resolve_links = True
     if (args.width <= 0 or args.height <= 0 or not math.isfinite(args.fps) or args.fps <= 0
             or not math.isfinite(args.interval) or args.interval < 0 or args.tile_size < 128
             or args.tiles_per_frame < 0 or not math.isfinite(args.budget_ms) or args.budget_ms <= 0
@@ -790,7 +802,7 @@ def main(argv=None):
         parser.error('NCNN confidence must be between 0 and 1 and threads positive')
     if args.localizer == 'hybrid' and not realtime:
         parser.error('--localizer hybrid requires --pipeline realtime')
-    if args.competition and args.no_resolve_links:
+    if args.competition and args.no_resolve_links and not args.flight:
         parser.error('--competition requires fetched page content; remove --no-resolve-links')
     if args.gray_capture and not linux:
         parser.error('--gray-capture requires Linux')
@@ -802,6 +814,8 @@ def main(argv=None):
         parser.error('--device, --inspect-camera, --exposure-us and --profile-dir require Linux V4L2')
     if args.auto_resolution and not linux:
         parser.error('--auto-resolution requires Linux V4L2')
+    if args.image_defaults and not linux:
+        parser.error('--image-defaults requires Linux V4L2')
     if linux and (args.exposure is not None or args.auto_exposure is not None):
         parser.error('Use --exposure-us on Linux; raw backend exposure values are not portable')
     if linux and (args.camera_name or args.backend not in ('auto', 'v4l2')):
@@ -833,7 +847,7 @@ def main(argv=None):
                              budget_ms=args.budget_ms, modules=args.qr_modules,
                              confirm_frames=args.confirm_frames, invert=args.try_invert,
                              max_candidates=args.max_candidates, discovery_every=args.discovery_every,
-                             target_ppm=args.target_ppm)
+                             target_ppm=args.target_ppm, flight=args.flight)
         if linux:
             source = ProcessCapture(vars(args))
         else:
@@ -861,7 +875,8 @@ def main(argv=None):
               f'links={"enabled" if resolver is not None else "disabled"}, preview={preview is not None}',
               file=sys.stderr, flush=True)
         with args.output.open('a', encoding='utf-8') as stream:
-            writer = ScanWriter(stream, resolver=resolver, on_event=feedback.publish if feedback is not None else None)
+            writer = ScanWriter(stream, resolver=resolver, on_event=feedback.publish if feedback is not None else None,
+                                flight=args.flight)
             with source as capture, OutputWorker(writer, args.save_frames, args.log_observations) as output, worker as decoder:
                 decoder.result_sink = output.submit
                 history = FrameHistory()

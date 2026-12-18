@@ -89,6 +89,25 @@ class LinuxCameraTests(unittest.TestCase):
             linux_camera.configure(Mock(get=Mock(return_value=30)), profile, options)
         self.assertEqual(setter.call_count, 1)
 
+    def test_image_defaults_restore_changed_supported_controls_only(self):
+        before = '''
+ contrast 0x00980901 (int) : min=0 max=511 step=1 default=256 value=0
+ gamma 0x00980910 (int) : min=10 max=30 step=10 default=20 value=10
+ sharpness 0x0098091b (int) : min=0 max=256 step=1 default=128 value=0
+ brightness 0x00980900 (int) : min=-127 max=127 step=1 default=0 value=0
+'''
+        after = before.replace('default=256 value=0', 'default=256 value=256').replace(
+            'default=20 value=10', 'default=20 value=20').replace('default=128 value=0', 'default=128 value=128')
+        profile = {'device': '/dev/video1', 'controls': linux_camera.parse_controls(before),
+                   'modes': linux_camera.parse_modes(FORMATS)}
+        options = dict(width=1920, height=1080, fps=30, image_defaults=True)
+        with patch.object(linux_camera, 'ctl', side_effect=[before, after]), \
+                patch.object(linux_camera, 'set_control', return_value={'validated': True}) as setter:
+            linux_camera.configure(Mock(get=Mock(return_value=30)), profile, options)
+        self.assertEqual([(call.args[1], call.args[2]) for call in setter.call_args_list],
+                         [('contrast', 256), ('gamma', 20), ('sharpness', 128)])
+        self.assertEqual(profile['controls']['contrast']['value'], 256)
+
     def test_exposure_feedback_deadband_ceiling_and_steps(self):
         control = {'min': 1, 'max': 10000, 'step': 1}
         self.assertEqual(linux_camera.exposure_step(control, 10, 120), 10)
@@ -283,6 +302,41 @@ class WorkerTests(unittest.TestCase):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_flight_target_is_version_one_with_quiet_zone(self):
+        target = qualification.mission_target('0 7')
+        self.assertEqual(target.shape, (29, 29))
+        self.assertTrue(np.all(target[:4] == 255))
+        self.assertTrue(np.all(target[:, -4:] == 255))
+        image = cv2.resize(target, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST)
+        self.assertEqual(cv2.QRCodeDetector().detectAndDecode(image)[0], '07')
+
+    def test_flight_optics_uses_slant_and_can_infer_fov(self):
+        projected = qualification.optical_report(1920, 21, 280, 8, hfov=70,
+                                                  altitude_m=8, tilt_deg=30)
+        self.assertAlmostEqual(projected['distance_m'], 8/np.cos(np.deg2rad(30)))
+        measured = qualification.optical_report(1920, 21, 280, 8,
+            outer_pixels=projected['compressed_outer_pixels'], altitude_m=8, tilt_deg=30)
+        self.assertAlmostEqual(measured['estimated_hfov_deg'], 70)
+
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for direct camera calibration')
+    def test_camera_fov_calibration_uses_detected_symbol_width(self):
+        target = qualification.mission_target('12')
+        image = np.full((1080, 1920), 180, np.uint8)
+        width = round(1920*.28/(2*2*np.tan(np.deg2rad(35))))
+        image[450:450+width, 860:860+width] = cv2.resize(target, (width,width), interpolation=cv2.INTER_NEAREST)
+        report = qualification.calibrate_frame(image, 280, 2)
+        self.assertAlmostEqual(report['estimated_hfov_deg'], 70, delta=1)
+        self.assertEqual(report['decoded_payload'], '12')
+
+    def test_flight_gate_uses_altitude_and_hover(self):
+        row = {'condition': 'sun', 'expected': ['12'], 'success': True, 'incorrect_payloads': [],
+               'distance_m': 9.24, 'altitude_m': 8, 'stable_hover': True, 'obliquity_deg': 30}
+        result = qualification.summarize([row]*100, flight=True)['sun']
+        self.assertTrue(result['qualification_pass'])
+        self.assertEqual(result['eligible_8m_hover_attempts'], 100)
+        self.assertFalse(qualification.summarize([dict(row, stable_hover=False)]*100,
+                                                  flight=True)['sun']['qualification_pass'])
+
     def test_optics_distinguishes_resolution_limit_from_decode_claim(self):
         report = qualification.optical_report(1920, 29, 297, 10, hfov=70)
         self.assertLess(report['native_pixels_per_module'], 1.2)

@@ -69,6 +69,103 @@ def synthetic_cases():
     yield "no_qr_clutter", base, [], {"condition": "negative_control"}
 
 
+def flight_cases():
+    """Two-digit Version 1 targets covering the small native pixel range."""
+    from qualification import mission_target
+    rng = np.random.default_rng(18)
+    base = np.full((1080, 1920), 155, np.uint8)
+    for x, y, width, height in ((30, 40, 580, 320), (1100, 680, 610, 360), (100, 620, 410, 360)):
+        texture = rng.integers(45, 210, (height//4, width//4), dtype=np.uint8)
+        base[y:y+height, x:x+width] = cv2.resize(texture, (width, height), interpolation=cv2.INTER_NEAREST)
+    for payload in ('12', '00', '79'):
+        source = cv2.resize(mission_target(payload), None, fx=12, fy=12, interpolation=cv2.INTER_NEAREST)
+        for size in (36, 48, 64, 80):
+            for condition in ('clean', 'shadow', 'glare', 'oblique', 'motion', 'jpeg'):
+                target = source.copy()
+                if condition == 'oblique':
+                    h, w = target.shape
+                    src = np.float32([[0, 0], [w-1, 0], [w-1, h-1], [0, h-1]])
+                    dst = np.float32([[w*.12, h*.12], [w*.88, 0], [w-1, h*.85], [0, h-1]])
+                    target = cv2.warpPerspective(target, cv2.getPerspectiveTransform(src, dst),
+                                                 (w, h), borderValue=255)
+                target = cv2.resize(target, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32)
+                if condition == 'shadow':
+                    target *= np.linspace(.30, 1., size)[None, :]
+                elif condition == 'glare':
+                    y, x = np.mgrid[:size, :size]/size
+                    veil = .78*np.exp(-((x-.62)**2+(y-.42)**2)/(.21**2))
+                    target = target*(1-veil)+255*veil
+                elif condition == 'motion':
+                    target = cv2.filter2D(target, -1, np.ones((1, 3), np.float32)/3)
+                data = np.uint8(np.clip(target, 0, 255))
+                frame = base.copy()
+                frame[480:480+size, 950:950+size] = data
+                if condition == 'jpeg':
+                    _, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                    frame = cv2.imdecode(encoded, cv2.IMREAD_GRAYSCALE)
+                yield f'{payload}_{size}px_{condition}', frame, [payload], {
+                    'condition': condition, 'outer_qr_pixels': size, 'modules': 21}
+    yield 'no_target', base, [], {'condition': 'negative_control', 'modules': 21}
+
+
+def benchmark_flight(args, cases):
+    from realtime import FastScanner, RecoveryScanner
+    from tracking import mission_digits
+    cv2.setNumThreads(1)
+    records = []
+    for name, frame, expected, details in cases:
+        if frame is None:
+            raise RuntimeError(f'Cannot read image {name}')
+        if args.save_images:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(args.output.parent / (name + '.png')), frame):
+                raise RuntimeError(f'Cannot save image {name}')
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        expected = [mission_digits(value) for value in expected] if expected is not None else None
+        options = dict(flight=True, qr_modules=details.get('modules', 21),
+                       no_zxing=args.no_zxing, no_lighting=args.no_lighting)
+        engines = (FastScanner(options), RecoveryScanner(options))
+        payloads, methods = set(), set()
+        compute_ms = 0.
+        first_ms = None
+        for index in range(args.passes):
+            # Small deterministic shifts approximate residual camera jitter in hover.
+            if index:
+                shift = (index % 3-1)*.35
+                image = cv2.warpAffine(gray, np.float32([[1, 0, shift], [0, 1, -shift]]),
+                                       (gray.shape[1], gray.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+            else:
+                image = gray
+            for engine in engines:
+                started = time.perf_counter()
+                observations = engine.observe(image, index+1, index/15)
+                compute_ms += (time.perf_counter()-started)*1000
+                for obs in observations:
+                    if obs['confirmed'] and obs['payload']:
+                        payloads.add(mission_digits(obs['payload']))
+                        methods.add(obs['method'])
+                if payloads and first_ms is None:
+                    first_ms = compute_ms
+                if expected and set(expected).issubset(payloads):
+                    break
+            if expected and set(expected).issubset(payloads):
+                break
+        success = expected is None and bool(payloads) or expected is not None and payloads == set(expected)
+        record = dict(details, name=name, expected=expected, payloads=sorted(payloads),
+                      success=success, first_compute_ms=first_ms, total_compute_ms=compute_ms,
+                      passes=index+1, methods=sorted(methods))
+        records.append(record)
+        print(f'{name}: {success}, first={first_ms}, passes={index+1}', flush=True)
+    positives = [row for row in records if row['expected']]
+    report = dict(mode='flight', records=records, positive_successes=sum(row['success'] for row in positives),
+                  positive_attempts=len(positives), incorrect_attempts=sum(
+                      bool(set(row['payloads'])-set(row['expected'])) for row in records if row['expected'] is not None),
+                  note='Sequential desktop decoder compute; use paced Pi recordings for scene-to-result timing.')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    print(f'Positive frames: {report["positive_successes"]}/{report["positive_attempts"]}')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, help="Directory of raw PNG/JPG frames; otherwise use synthetic cases")
@@ -76,6 +173,7 @@ def main(argv=None):
     parser.add_argument("--passes", type=int, default=8, help="Maximum rolling scans per still image")
     parser.add_argument("--no-zxing", action="store_true")
     parser.add_argument("--no-lighting", action="store_true")
+    parser.add_argument("--flight", action="store_true", help="Benchmark actual flight decoder workers on small two-digit QR targets")
     parser.add_argument("--save-images", action="store_true", help="Save synthetic test images alongside results")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent / "benchmark_output/results.json")
     args = parser.parse_args(argv)
@@ -88,7 +186,13 @@ def main(argv=None):
         cases = ((p.name, cv2.imread(str(p)), [args.expected] if args.expected is not None else None,
                   {"condition": "camera_frame"}) for p in paths)
     else:
-        cases = synthetic_cases()
+        cases = flight_cases() if args.flight else synthetic_cases()
+    if args.flight:
+        if args.expected is not None:
+            from tracking import mission_digits
+            if mission_digits(args.expected) is None:
+                parser.error('--flight expects a two-digit QR payload')
+        return benchmark_flight(args, cases)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     baseline = create_detector()
     baseline.setScaleFactor(0.5)

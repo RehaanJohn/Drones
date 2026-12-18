@@ -106,6 +106,21 @@ class RangeRegressionTests(unittest.TestCase):
         self.assertTrue(all(max(call.args[0].shape) < 300 for call in flow.call_args_list))
         self.assertIsNone(realtime.follow_region(image, np.full_like(image, 180), corners))
 
+    def test_optical_flow_tracks_small_hover_rotation(self):
+        image = np.full((480, 640), 170, np.uint8)
+        qr = cv2.QRCodeEncoder_create().encode('12')
+        ys, xs = np.where(qr == 0)
+        qr = cv2.copyMakeBorder(qr[ys.min():ys.max()+1, xs.min():xs.max()+1], 4, 4, 4, 4,
+                                cv2.BORDER_CONSTANT, value=255)
+        image[140:340, 220:420] = cv2.resize(qr, (200,200), interpolation=cv2.INTER_NEAREST)
+        corners = np.float32([[240,160], [400,160], [400,320], [240,320]])
+        transform = cv2.getRotationMatrix2D((320, 240), 6, 1.)
+        transform[:, 2] += [3,-2]
+        rotated = cv2.warpAffine(image, transform, (640,480), borderValue=170)
+        mapped = realtime.follow_region(image, rotated, corners)
+        self.assertIsNotNone(mapped)
+        np.testing.assert_allclose(mapped, cv2.transform(corners[None], transform)[0], atol=2)
+
     def test_small_candidate_gets_upscale_even_after_localization_budget(self):
         engine = realtime.FastScanner({'fast_budget_ms': .001})
         image = np.full((400, 640), 160, np.uint8)

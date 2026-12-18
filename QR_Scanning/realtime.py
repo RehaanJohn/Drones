@@ -45,11 +45,11 @@ def scanner_options(options, fast=False):
                 modules=options.get('qr_modules', 29), confirm_frames=options.get('confirm_frames', 1),
                 use_zxing=not options.get('no_zxing', False), lighting=not options.get('no_lighting', False),
                 max_candidates=options.get('max_candidates', 4), target_ppm=options.get('target_ppm', 5),
-                invert=options.get('try_invert', False))
+                invert=options.get('try_invert', False), flight=options.get('flight', False))
 
 
 def follow_region(previous, current, corners):
-    """Forward/backward checked local translation; reject uncertain correspondences."""
+    """Forward/backward checked local tracking with bounded rotation and scale."""
     rect = roi_rect(previous.shape, corners, .1)
     if rect is None or previous.shape != current.shape:
         return None
@@ -76,23 +76,36 @@ def follow_region(previous, current, corners):
         return None
     offsets = (moved-points).reshape(-1, 2)[good]
     shift = np.median(offsets, axis=0)
-    if not np.isfinite(shift).all() or np.median(np.linalg.norm(offsets-shift, axis=1)) > 2:
+    if not np.isfinite(shift).all():
         return None
     mapped = np.asarray(corners, np.float32) + shift
+    if np.median(np.linalg.norm(offsets-shift, axis=1)) > 2:
+        origin = np.float32([left, top])
+        source = points.reshape(-1, 2)[good]
+        destination = moved.reshape(-1, 2)[good]
+        transform, inliers = cv2.estimateAffinePartial2D(source, destination, method=cv2.RANSAC,
+                                                         ransacReprojThreshold=1.5, maxIters=64)
+        if transform is None or inliers is None or np.count_nonzero(inliers) < max(4, len(source)*.75):
+            return None
+        scale = float(np.linalg.norm(transform[:, 0]))
+        if not .8 <= scale <= 1.25 or abs(float(transform[1, 0])) > .35*scale:
+            return None
+        mapped = cv2.transform((np.asarray(corners, np.float32)-origin)[None], transform)[0] + origin
     if mapped.min() < 0 or mapped[:, 0].max() >= current.shape[1] or mapped[:, 1].max() >= current.shape[0]:
         return None
     return mapped
 
 
-def fast_track_priority(track):
+def fast_track_priority(track, flight=False):
     """Favor small native regions when equally old tracks compete for a decode."""
     extent = float(np.max(np.ptp(track.corners, axis=0)))
-    return track.last_service, not bool(track.payload_frames), extent > 160, -track.score
+    return track.last_service, not bool(track.payload_frames), extent > (96 if flight else 160), -track.score
 
 
 class FastScanner:
     def __init__(self, options):
         self.engine = QRScanner(**scanner_options(options, fast=True))
+        self.flight = options.get('flight', False)
         self.tracker = self.engine.tracker
         self.previous = None
         self.previous_stamp = None
@@ -111,8 +124,17 @@ class FastScanner:
         usable = set()
         discovery_due = tracker.sequence % 3 == 1
         method_ms = {}
+        direct = []
+        if self.flight and discovery_due and self.engine.use_zxing:
+            # The Pi measured a native ZXing pass at around 12 ms, well below
+            # the cost of finding texture candidates in a busy 1080p image.
+            before = time.perf_counter()
+            direct = tracker._read(gray)
+            method_ms['full'] = (time.perf_counter()-before)*1000
+            for text, points in direct:
+                tracker._record(text, points, 'fast/full', gray, frame_id, stamp, captured_at)
         if not discovery_due and self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
-            for track in sorted(tracker.tracks, key=fast_track_priority):
+            for track in sorted(tracker.tracks, key=lambda t: fast_track_priority(t, self.flight)):
                 if usable and time.perf_counter()-started >= tracker.budget * .5:
                     break
                 if not track.payload_frames and np.max(np.ptp(track.corners, axis=0)) > 320:
@@ -124,11 +146,12 @@ class FastScanner:
         for points in proposals:
             usable.add(tracker._associate(points, stamp).id)
         # Retained tracks get service even between independent localizer runs.
-        candidates = tracker.finder.find(gray) if not usable or discovery_due else []
+        candidates = tracker.finder.find(gray) if not direct and (not usable or discovery_due) else []
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
-        live = sorted((t for t in tracker.tracks if t.id in usable), key=fast_track_priority)
+        live = sorted((t for t in tracker.tracks if t.id in usable and not direct),
+                      key=lambda t: fast_track_priority(t, self.flight))
         for index, track in enumerate(live):
             if index and time.perf_counter()-started >= tracker.budget:
                 break
@@ -170,14 +193,15 @@ class FastScanner:
                 break
         # Keep easy crop decodes cheap (the successful path in Test 4.2/4.3).
         # Independently search the entire frame if the heuristic missed the code.
-        if discovery_due and not any(o['payload'] for o in tracker.observations):
+        if discovery_due and 'full' not in method_ms and not any(o['payload'] for o in tracker.observations):
             before = time.perf_counter()
             for text, points in tracker._read(gray, downscale=True):
                 tracker._record(text, points, 'fast/full', gray, frame_id, stamp, captured_at)
             method_ms['full'] = (time.perf_counter()-before)*1000
         self.previous, self.previous_stamp = gray, stamp
         elapsed = (time.perf_counter()-started)*1000
-        self.last_stats = dict(decode_ms=elapsed, localize_ms=(localized-started)*1000,
+        self.last_stats = dict(decode_ms=elapsed, localize_ms=max(0, (localized-started)*1000-method_ms.get('full',0))
+                               if self.flight and self.engine.use_zxing and discovery_due else (localized-started)*1000,
                                budget_overrun_ms=max(0, elapsed-tracker.budget*1000),
                                tracks=len(tracker.tracks), candidates=len(candidates), method_ms=method_ms,
                                methods=sorted({o['method'] for o in tracker.observations}))

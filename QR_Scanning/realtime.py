@@ -57,11 +57,18 @@ def follow_region(previous, current, corners):
     points = cv2.goodFeaturesToTrack(previous[y1:y2, x1:x2], 16, .05, 3)
     if points is None or len(points) < 4:
         return None
-    points += np.float32([x1, y1])
-    moved, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None, winSize=(15, 15), maxLevel=2)
+    # Include room for motion and the coarsest LK window, but build pyramids
+    # only for this region instead of twice over all 1080p pixels per track.
+    margin = max(32, min(96, max(x2-x1, y2-y1)//2))
+    left, top = max(0, x1-margin), max(0, y1-margin)
+    right, bottom = min(previous.shape[1], x2+margin), min(previous.shape[0], y2+margin)
+    old = previous[top:bottom, left:right]
+    new = current[top:bottom, left:right]
+    points += np.float32([x1-left, y1-top])
+    moved, status, _ = cv2.calcOpticalFlowPyrLK(old, new, points, None, winSize=(15, 15), maxLevel=2)
     if moved is None:
         return None
-    back, status_back, _ = cv2.calcOpticalFlowPyrLK(current, previous, moved, None, winSize=(15, 15), maxLevel=2)
+    back, status_back, _ = cv2.calcOpticalFlowPyrLK(new, old, moved, None, winSize=(15, 15), maxLevel=2)
     if back is None:
         return None
     good = (status.ravel() != 0) & (status_back.ravel() != 0) & (np.linalg.norm(back-points, axis=2).ravel() < 1.5)
@@ -96,16 +103,20 @@ class FastScanner:
         tracker.observations = []
         tracker.tracks = [t for t in tracker.tracks if 0 <= stamp-t.seen < TRACK_TTL]
         usable = set()
-        if self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
-            for track in tracker.tracks:
+        discovery_due = tracker.sequence % 3 == 1
+        if not discovery_due and self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
+            for track in sorted(tracker.tracks, key=lambda t: (t.last_service, -t.score)):
+                if usable and time.perf_counter()-started >= tracker.budget * .5:
+                    break
                 mapped = follow_region(self.previous, gray, track.corners)
                 if mapped is not None:
                     track.corners = mapped
+                    track.seen = stamp
                     usable.add(track.id)
         for points in proposals:
             usable.add(tracker._associate(points, stamp).id)
         # Retained tracks get service even between independent localizer runs.
-        candidates = tracker.finder.find(gray) if not usable or tracker.sequence % 3 == 1 else []
+        candidates = tracker.finder.find(gray) if not usable or discovery_due else []
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
@@ -122,12 +133,15 @@ class FastScanner:
             track.last_service = tracker.sequence
             names = ['crop', 'crop-up'] if track.last_method != 'crop-up' else ['crop-up', 'crop']
             found = []
+            edge = max(1., float(np.min(np.linalg.norm(track.corners-np.roll(track.corners, -1, axis=0), axis=1))))
+            scale = min(4., max(1., tracker.target_ppm*tracker.modules/edge))
             for name in names:
-                if name != names[0] and time.perf_counter()-started >= tracker.budget:
+                # A small code needs its enlarged attempt even when localization
+                # used the budget. Bound that extra work to a small ROI.
+                small_retry = index == 0 and name == 'crop-up' and scale > 1.5 and max(roi.shape) <= 256
+                if name != names[0] and not small_retry and time.perf_counter()-started >= tracker.budget:
                     break
                 before = time.perf_counter()
-                edge = max(1., float(np.min(np.linalg.norm(track.corners-np.roll(track.corners, -1, axis=0), axis=1))))
-                scale = min(4., max(1., tracker.target_ppm*tracker.modules/edge))
                 found = tracker._run(name, track, roi, (x1, y1), scale)
                 method_ms[name] = method_ms.get(name, 0) + (time.perf_counter()-before)*1000
                 if found:
@@ -181,7 +195,7 @@ class RecoveryScanner:
         if self.shape != gray.shape:
             self.shape, self.cursor = gray.shape, 0
             self.retry = None
-            grids = [tile_regions(gray.shape, edge) for edge in (384, 192)]
+            grids = [tile_regions(gray.shape, edge) for edge in (640, 384, 192)]
             self.tiles = list(dict.fromkeys(region for i in range(max(map(len, grids)))
                                            for grid in grids for region in grid[i:i+1]))
             self.sweep_start = stamp
@@ -242,6 +256,22 @@ class RecoveryScanner:
         method_ms[recipe or 'zxing'] = (time.perf_counter()-before)*1000
         for text, points in found:
             tracker._record(text, points, 'recovery/'+kind+'/'+(recipe or 'raw'), gray, frame_id, stamp, captured_at)
+        if kind == 'tile' and not found:
+            # A single tile per job took over a minute to sweep in the Pi log.
+            # Spend spare budget on native pixels before expensive recovery.
+            before = time.perf_counter()
+            for _ in range(5):
+                if time.perf_counter()-began >= tracker.budget * .65:
+                    break
+                a, b, c, d = self.next_tile(stamp)
+                tile = np.ascontiguousarray(gray[b:d, a:c])
+                decoded = tracker._read(tile)
+                for text, points in decoded:
+                    tracker._record(text, points+(a, b), 'recovery/tile/raw', gray, frame_id, stamp, captured_at)
+                if decoded:
+                    found.extend(decoded)
+                    break
+            method_ms['extra_tiles'] = (time.perf_counter()-before)*1000
         if not found and self.model is not None and recipe is None:
             before = time.perf_counter()
             boxes = self.model.infer(roi, (x1, y1), kind+'/raw')

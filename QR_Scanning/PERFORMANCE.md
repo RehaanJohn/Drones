@@ -40,11 +40,12 @@ The Linux default consists of the main display/coordinator and three child proce
 1. Capture: V4L2 camera ownership, optional direct grayscale JPEG decoding, bounded
    shared memory, generation checks and camera recovery.
 2. Fast decoding: newest-frame crops, ZXing, bounded enlargement and locally checked
-   forward/backward optical flow. The initial scheduling target is 33 ms. No WeChat
+   forward/backward optical flow on padded regions. The initial scheduling target is 33 ms. No WeChat
    or lighting-recovery call runs here.
-3. Discovery/recovery: one selected view per job, native crops, periodic full-frame
-   ZXing, and alternating 384/192-pixel tiles with 25% overlap. Every fourth job
-   must advance independent spatial coverage. Hybrid mode adds one NCNN inference
+3. Discovery/recovery: native crops, periodic full-frame ZXing, and alternating
+   640/384/192-pixel tiles with 25% overlap. Every fourth job must advance independent
+   spatial coverage, with up to five extra raw tiles within the scheduling budget.
+   Hybrid mode adds one NCNN inference
    on a failed raw view, followed by immediate decoding of original-resolution crops.
 
 Raw views come first. Later jobs may retry the original source crop with WeChat,

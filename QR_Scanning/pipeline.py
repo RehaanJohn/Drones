@@ -548,17 +548,27 @@ def runtime_inventory():
                              if any(key in line for key in ('JPEG:', 'SIMD', 'NEON', 'Parallel framework'))])
 
 
-def live_overlay(frame, analysis=None):
+def live_overlay(frame, analysis=None, max_width=None):
     """Current camera remains untouched by stale geometry; evidence gets its own inset."""
+    if max_width is not None and frame.shape[1] > max_width:
+        frame = cv2.resize(frame, (max_width, round(frame.shape[0]*max_width/frame.shape[1])),
+                           interpolation=cv2.INTER_AREA)
     image = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame.copy()
     cv2.putText(image, 'LIVE CAMERA | Q / Esc to quit', (8, 24),
                 cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 220, 255), 1)
     if analysis is not None:
         source, observations, stamp = analysis
-        thumb = overlay(source, observations)
         h, w = image.shape[:2]
         tw, th = max(1, int(w * .4)), max(1, int(h * .4))
-        image[h-th:, w-tw:] = cv2.resize(thumb, (tw, th), interpolation=cv2.INTER_AREA)
+        if max_width is not None:
+            scale = np.array([tw/source.shape[1], th/source.shape[0]])
+            thumb = cv2.resize(source, (tw, th), interpolation=cv2.INTER_AREA)
+            scaled = [dict(o, corners=(np.asarray(o['corners'])*scale).tolist())
+                      for o in observations if o['corners'] is not None]
+            image[h-th:, w-tw:] = overlay(thumb, scaled)
+        else:
+            image[h-th:, w-tw:] = cv2.resize(overlay(source, observations), (tw, th),
+                                              interpolation=cv2.INTER_AREA)
         cv2.putText(image, f'Last analysis: {(time.monotonic()-stamp)*1000:.0f} ms old',
                     (w-tw, max(45, h-th-8)), cv2.FONT_HERSHEY_SIMPLEX, .5, (0, 220, 255), 1)
     return image

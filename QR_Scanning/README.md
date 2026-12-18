@@ -227,7 +227,8 @@ settling latency. Validate settling using recordings and control-change timestam
 Linux defaults to `--pipeline realtime --localizer heuristic`: fresh native grayscale
 frames feed independent fast crop and discovery/recovery processes. `--localizer hybrid`
 adds NCNN proposals to the recovery process. Every fourth recovery job advances an
-independent 384/192-pixel overlapping tile search. Original views precede corrections.
+independent 640/384/192-pixel overlapping tile search, using spare budget for up to
+five additional raw tiles. Original views precede corrections.
 The fast process uses ZXing crops, bounded enlargement and checked optical flow;
 WeChat and lighting recovery run in the other process. A 33 ms fast budget and
 150 ms recovery budget are scheduling targets, not hard native-call deadlines.

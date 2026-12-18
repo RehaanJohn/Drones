@@ -19,6 +19,57 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    def test_optical_flow_builds_local_pyramids_and_preserves_coordinates(self):
+        image = np.full((1080, 1920), 180, np.uint8)
+        qr = cv2.resize(cv2.QRCodeEncoder_create().encode('local-flow'), (96, 96),
+                        interpolation=cv2.INTER_NEAREST)
+        image[300:396, 900:996] = qr
+        shifted = cv2.warpAffine(image, np.float32([[1, 0, 9], [0, 1, -6]]),
+                                 (1920, 1080), borderValue=180)
+        corners = np.float32([[900,300], [996,300], [996,396], [900,396]])
+        with patch.object(cv2, 'calcOpticalFlowPyrLK', wraps=cv2.calcOpticalFlowPyrLK) as flow:
+            mapped = realtime.follow_region(image, shifted, corners)
+        np.testing.assert_allclose(mapped, corners + [9, -6], atol=1)
+        self.assertTrue(all(max(call.args[0].shape) < 300 for call in flow.call_args_list))
+        self.assertIsNone(realtime.follow_region(image, np.full_like(image, 180), corners))
+
+    def test_small_candidate_gets_upscale_even_after_localization_budget(self):
+        engine = realtime.FastScanner({'fast_budget_ms': .001})
+        image = np.full((400, 640), 160, np.uint8)
+        corners = np.float32([[50,50], [90,50], [90,90], [50,90]])
+        with patch.object(engine.tracker.finder, 'find', return_value=[(corners, 100)]), \
+                patch.object(engine.tracker, '_run', side_effect=[[], [('small', corners)]]) as run:
+            observations = engine.observe(image, 1, 1)
+        self.assertEqual([call.args[0] for call in run.call_args_list], ['crop', 'crop-up'])
+        self.assertTrue(any(o['confirmed'] and o['payload'] == 'small' for o in observations))
+
+    def test_recovery_spends_spare_budget_on_additional_native_tiles(self):
+        engine = realtime.RecoveryScanner({'budget_ms': 1000})
+        engine.job = 3
+        image = np.full((1080, 1920), 160, np.uint8)
+        points = np.float32([[20,20], [60,20], [60,60], [20,60]])
+        with patch.object(engine.tracker.finder, 'find', return_value=[]), \
+                patch.object(engine.tracker, '_read', side_effect=[[], [('tile', points)]]) as read:
+            observations = engine.observe(image, 1, 1)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(engine.cursor, 2)
+        offset = engine.tiles[1][:2]
+        np.testing.assert_allclose(observations[0]['corners'], points + offset)
+        self.assertTrue(observations[0]['confirmed'])
+
+    def test_reduced_preview_keeps_native_input_and_analysis_separate(self):
+        current = np.full((1080, 1920), 90, np.uint8)
+        source = np.full_like(current, 180)
+        observation = dict(corners=[[200,200], [400,200], [400,400], [200,400]],
+                           confirmed=True, payload='old', quality={'module_px_estimate': 3},
+                           track_id=1, method='test')
+        display = pipeline.live_overlay(current, (source, [observation], time.monotonic()), max_width=960)
+        self.assertEqual(display.shape, (540, 960, 3))
+        np.testing.assert_array_equal(display[100, 100], [90, 90, 90])
+        np.testing.assert_array_equal(display[-10, -10], [180, 180, 180])
+        self.assertTrue(np.all(current == 90))
+        self.assertTrue(np.all(source == 180))
+
     def test_glare_recovery_decodes_veiled_qr_from_native_pixels(self):
         payload = 'GLARE-RECOVERY-01'
         qr = cv2.QRCodeEncoder_create().encode(payload)

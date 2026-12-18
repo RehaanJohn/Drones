@@ -35,7 +35,7 @@ async def lifespan(server):
 mcp = FastMCP(
     "Pixhawk",
     instructions=(
-        "Call connect_drone before using other tools. Check returned status: "
+        "Call connect_drone before using flight or telemetry tools. The scan_qr tool can be used independently. Check returned status: "
         "a sent command does not confirm the vehicle reached its target. "
         "Ask the user to confirm arming, takeoff, or waypoint movement before "
         "calling those tools."
@@ -107,6 +107,15 @@ def set_flight_mode(mode: str) -> dict:
 def get_telemetry() -> dict:
     """Get current position, groundspeed, heading, armed state, and flight mode."""
     return drone.get_telemetry()
+
+
+@mcp.tool()
+def scan_qr(timeout: float = 15.0) -> str:
+    """Scan the Raspberry Pi webcam and return the first QR's resolved text.
+
+    Timeout includes camera startup and any URL content lookup, in seconds.
+    """
+    return drone.scan_qr(timeout)
 
 
 if __name__ == "__main__":

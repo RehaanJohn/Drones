@@ -8,6 +8,15 @@ This talks directly to the Pixhawk over MAVLink (USB or TELEM2 serial).
 Run it on the Raspberry Pi, alongside MAVProxy if you want Mission Planner
 connected at the same time (see README for the MAVProxy routing setup).
 """
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from threading import Lock
 import time
 
 from pymavlink import mavutil
@@ -18,6 +27,7 @@ class DroneController:
         self.connection_string = connection_string
         self.baud = baud
         self.master = None
+        self._camera_lock = Lock()
 
     def connect(self, timeout: int = 30, retries: int = 3, retry_delay: float = 3.0) -> dict:
         """Open the MAVLink connection and wait for the first heartbeat.
@@ -147,6 +157,82 @@ class DroneController:
             "armed": bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED) if hb else None,
             "mode": self.master.flightmode if hb else None,
         }
+
+    def scan_qr(self, timeout: float = 15.0) -> str:
+        """Scan the Pi webcam and return the first successful QR's text.
+
+        The existing QR scanner resolves URL payloads before publishing its
+        final result. The camera is released even when the scan times out.
+        """
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("QR scan timeout must be positive and finite")
+
+        root = Path(__file__).resolve().parents[1]
+        scanner = root / "QR_Scanning" / "scanner.py"
+        python_path = os.environ.get("QR_SCANNER_PYTHON")
+        if not python_path:
+            # The Pi's QR scanner and MCP server use separate virtual environments.
+            interpreter = Path("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            candidates = (root / "venv" / interpreter,
+                          scanner.parent / ".venv" / interpreter,
+                          root / ".venv" / interpreter)
+            python_path = str(next((path for path in candidates if path.is_file()), Path(sys.executable)))
+
+        with self._camera_lock, tempfile.TemporaryDirectory(prefix="drone-qr-") as directory:
+            output = Path(directory) / "scans.jsonl"
+            command = [python_path, "-u", str(scanner), "--competition",
+                       "--no-preview", "--output", str(output)]
+            if sys.platform.startswith("linux"):
+                command.append("--auto-resolution")
+
+            with tempfile.TemporaryFile() as log:
+                process = subprocess.Popen(command, cwd=scanner.parent, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=log,
+                                           start_new_session=(os.name == "posix"))
+                deadline = time.monotonic() + timeout
+                last_error = None
+                try:
+                    while True:
+                        if output.is_file():
+                            for line in output.read_bytes().splitlines():
+                                try:
+                                    result = json.loads(line)
+                                except (json.JSONDecodeError, UnicodeDecodeError):
+                                    continue  # The scanner may still be writing this line.
+                                if result.get("type") != "result":
+                                    continue
+                                content = result.get("content")
+                                if result.get("status") == "ok" and isinstance(content, str) and content:
+                                    return content
+                                if result.get("status") == "resolution_failed":
+                                    last_error = result.get("error")
+                        if process.poll() is not None:
+                            log.seek(max(0, log.seek(0, os.SEEK_END) - 1500))
+                            details = log.read().decode("utf-8", errors="replace").strip()
+                            raise RuntimeError(f"QR scanner exited before a successful scan: {details}")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            detail = f" (last link error: {last_error})" if last_error else ""
+                            raise TimeoutError(f"No successful QR scan within {timeout:g} seconds{detail}")
+                        time.sleep(min(.05, remaining))
+                finally:
+                    if process.poll() is None:
+                        # SIGINT lets the scanner close its camera and child workers.
+                        if os.name == "posix":
+                            process.send_signal(signal.SIGINT)
+                        else:
+                            process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            if os.name == "posix":
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                            else:
+                                process.kill()
+                            process.wait(timeout=2)
 
     def _wait_ack(self, label: str, timeout: int = 5) -> dict:
         ack = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=timeout)

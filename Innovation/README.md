@@ -13,15 +13,15 @@ flowchart LR
 
 ## Code layout
 
-- `server.py`: FastMCP entry point, nine typed tools, serialized MAVLink access,
+- `server.py`: FastMCP entry point, ten typed tools, serialized MAVLink access,
   and connection cleanup when the server exits. Hardware connects only when
   `connect_drone` is called.
 - `Drone_Controller.py`: existing pymavlink connection, flight commands, ACK
   handling, and telemetry polling.
 - `MCP_Server.py`: compatibility launcher for existing MCP configurations.
 - `requirements.txt`: FastMCP and pymavlink dependencies.
-- `../QR_Scanning/`: independent terminal camera/QR scanner that writes scans
-  to a file. It is not exposed as MCP tools.
+- `../QR_Scanning/`: terminal camera/QR scanner, also called by the
+  `scan_qr` MCP tool when a single result is needed.
 
 The former `app.py` Flask chat UI and `chat_agent.py` Groq/Gemini loop have been
 removed. QR scanning now runs separately in the terminal; see
@@ -155,6 +155,14 @@ run the SSH server and MAVProxy against the same USB port at the same time.
 | `land` | none | Send a landing command |
 | `set_flight_mode` | `mode: str` | Request a supported flight mode |
 | `get_telemetry` | none | Read position, altitude, speed, heading, armed state, and mode |
+| `scan_qr` | `timeout: float = 15.0` | Return the first successful QR result as text, then release the webcam |
+
+`DroneController.scan_qr()` uses the existing QR scanner's competition pipeline
+and works independently of the MAVLink connection. The timeout includes camera
+startup and URL resolution. It automatically finds the Pi's scanner virtual
+environment, or accepts an explicit interpreter path via `QR_SCANNER_PYTHON`.
+Install the requirements in `../QR_Scanning/requirements.txt` in that environment.
+Close any standalone scanner using the webcam before requesting a scan.
 
 The controller's flight behavior is retained. `mode_set_requested` and
 `waypoint_sent` indicate a request was sent; they do not prove completion.

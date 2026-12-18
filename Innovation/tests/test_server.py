@@ -23,6 +23,7 @@ TOOLS = {
     "land": ("land", {}, (), {}),
     "set_flight_mode": ("set_mode", {"mode": "LOITER"}, ("LOITER",), {}),
     "get_telemetry": ("get_telemetry", {}, (), {}),
+    "scan_qr": ("scan_qr", {"timeout": 3.0}, (3.0,), {}),
 }
 
 
@@ -31,6 +32,7 @@ class ServerTests(unittest.TestCase):
         fake = Mock()
         for method, *_ in TOOLS.values():
             getattr(fake, method).return_value = {"status": "test"}
+        fake.scan_qr.return_value = "12"
 
         async def exercise():
             async with Client(server.mcp) as client:
@@ -40,7 +42,7 @@ class ServerTests(unittest.TestCase):
                 fake.connect.assert_not_called()
                 for name, (method, arguments, args, kwargs) in TOOLS.items():
                     result = await client.call_tool(name, arguments)
-                    self.assertEqual(result.data, {"status": "test"})
+                    self.assertEqual(result.data, "12" if name == "scan_qr" else {"status": "test"})
                     getattr(fake, method).assert_called_once_with(*args, **kwargs)
                 invalid = await client.call_tool("takeoff", {}, raise_on_error=False)
                 self.assertTrue(invalid.is_error)

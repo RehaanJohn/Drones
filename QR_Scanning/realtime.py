@@ -133,12 +133,21 @@ class FastScanner:
         for points in proposals:
             usable.add(tracker._associate(points, stamp).id)
         # Retained tracks get service even between independent localizer runs.
-        candidates = tracker.finder.find(gray) if not direct and (not usable or discovery_due) else []
+        candidates = []
+        if not direct and (not usable or discovery_due):
+            # Alternate sensitivity after a missed discovery; low-contrast
+            # distant symbols can be drowned out by stronger scene texture.
+            fraction = .28 if tracker.sequence % 6 == 4 else .4
+            candidates = tracker.finder.find(gray, contrast_fraction=fraction)
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
         localization_ms = (localized-started)*1000-method_ms.get('full', 0)
         live = sorted((t for t in tracker.tracks if t.id in usable and not direct), key=fast_track_priority)
+        # On alternate visits, reuse a recently decoded region first. Other
+        # visits retain oldest-service ordering to discover additional codes.
+        if tracker.sequence % 2 == 0:
+            live.sort(key=lambda track: not bool(track.payload_frames))
         for index, track in enumerate(live):
             if index and time.perf_counter()-started >= tracker.budget:
                 break
@@ -271,7 +280,8 @@ class RecoveryScanner:
                        and 0 <= stamp-self.retry[1] < TRACK_TTL)
         # A scheduled tile, overview or historical retry does not use freshly
         # localized candidates. Spend that time on decoding instead.
-        candidates = (tracker.finder.find(gray)
+        fraction = .28 if next_job % 2 == 0 else .4
+        candidates = (tracker.finder.find(gray, contrast_fraction=fraction)
                       if next_job % 4 != 0 and next_job % 8 != 1 and not retry_ready else [])
         for points, score in candidates:
             tracker._associate(points, stamp, score=score)
@@ -302,6 +312,25 @@ class RecoveryScanner:
         method_ms[recipe or 'zxing'] = (time.perf_counter()-before)*1000
         for text, points in found:
             tracker._record(text, points, 'recovery/'+kind+'/'+(recipe or 'raw'), gray, frame_id, stamp, captured_at)
+        # Recover a small candidate on its current frame while the pixels
+        # are available, before scheduling a slower historical retry.
+        if kind == 'candidate' and not found and max(roi.shape) <= 192:
+            points, _ = candidates[(self.candidate_cursor-1) % len(candidates)]
+            track = tracker._associate(points, stamp, refresh=False)
+            edge = max(1., float(np.min(np.linalg.norm(points-np.roll(points, -1, axis=0), axis=1))))
+            scale = min(4., max(2., tracker.target_ppm*tracker.modules/edge))
+            before = time.perf_counter()
+            found = tracker._run('crop-up', track, roi, (x1, y1), scale)
+            if not found and self.engine.lighting and time.perf_counter()-began < tracker.budget:
+                if has_veiling_glare(roi):
+                    found = tracker._run('glare', track, roi, (x1, y1), scale)
+                elif max(roi.shape) <= 160:
+                    found = tracker._run('native-contrast', track, roi, (x1, y1), scale)
+            if not found and max(roi.shape) <= 160 and time.perf_counter()-began < tracker.budget:
+                found = tracker._run('deblur', track, roi, (x1, y1), scale)
+            method_ms['candidate_recovery'] = (time.perf_counter()-before)*1000
+            for text, points in found:
+                tracker._record(text, points, 'recovery/candidate/enhanced', gray, frame_id, stamp, captured_at)
         if kind == 'overview' and not found and self.model is None:
             before = time.perf_counter()
             for index, points in enumerate(finder_pattern_regions(gray, tracker.finder.max_candidates)):

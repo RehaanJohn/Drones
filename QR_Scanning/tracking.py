@@ -146,7 +146,7 @@ class CandidateFinder:
         self.min_px, self.min_score = min_px, min_score
         self.kernel = np.ones((3, 3), np.uint8)
 
-    def find(self, gray):
+    def find(self, gray, contrast_fraction=.4):
         if self.max_candidates == 0:
             return []
         h, w = gray.shape[:2]
@@ -162,7 +162,7 @@ class CandidateFinder:
         if not active.size:
             return []
         top = float(np.percentile(active, 90))
-        threshold = max(self.min_score, .4 * top)
+        threshold = max(self.min_score, contrast_fraction * top)
         for _ in range(3):
             mask = (score >= threshold).astype(np.uint8)
             if mask.mean() <= .12:

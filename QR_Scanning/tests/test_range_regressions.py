@@ -143,6 +143,19 @@ class RangeRegressionTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], ['crop', 'crop-up'])
         self.assertTrue(any(o['confirmed'] and o['payload'] == 'small' for o in observations))
 
+    def test_small_recovery_candidate_is_upscaled_on_its_current_frame(self):
+        engine = realtime.RecoveryScanner({'budget_ms': 1000})
+        engine.job = 1
+        image = np.full((400, 640), 160, np.uint8)
+        points = np.float32([[100, 100], [140, 100], [140, 140], [100, 140]])
+        with patch.object(engine.tracker.finder, 'find', return_value=[(points, 100)]), \
+                patch.object(engine.tracker, '_read', return_value=[]), \
+                patch.object(engine.tracker, '_run', return_value=[('12', points)]) as run:
+            observations = engine.observe(image, 7, 10)
+        self.assertEqual(run.call_args.args[0], 'crop-up')
+        self.assertTrue(any(o['confirmed'] and o['payload'] == '12' and o['frame_id'] == 7
+                            for o in observations))
+        self.assertIsNone(engine.retry)
     def test_recovery_spends_spare_budget_on_additional_native_tiles(self):
         engine = realtime.RecoveryScanner({'budget_ms': 1000})
         engine.job = 3

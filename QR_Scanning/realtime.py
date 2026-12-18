@@ -17,11 +17,11 @@ import numpy as np
 
 if __package__:
     from .scanner import QRScanner, create_detector, tile_regions
-    from .tracking import TRACK_TTL, has_veiling_glare, roi_rect
+    from .tracking import TRACK_TTL, Track, has_veiling_glare, roi_rect
     from .pipeline import replace_latest, _attach_shm
 else:
     from scanner import QRScanner, create_detector, tile_regions
-    from tracking import TRACK_TTL, has_veiling_glare, roi_rect
+    from tracking import TRACK_TTL, Track, has_veiling_glare, roi_rect
     from pipeline import replace_latest, _attach_shm
 
 
@@ -104,6 +104,7 @@ class FastScanner:
         tracker.tracks = [t for t in tracker.tracks if 0 <= stamp-t.seen < TRACK_TTL]
         usable = set()
         discovery_due = tracker.sequence % 3 == 1
+        method_ms = {}
         if not discovery_due and self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
             for track in sorted(tracker.tracks, key=lambda t: (t.last_service, -t.score)):
                 if usable and time.perf_counter()-started >= tracker.budget * .5:
@@ -111,7 +112,6 @@ class FastScanner:
                 mapped = follow_region(self.previous, gray, track.corners)
                 if mapped is not None:
                     track.corners = mapped
-                    track.seen = stamp
                     usable.add(track.id)
         for points in proposals:
             usable.add(tracker._associate(points, stamp).id)
@@ -120,7 +120,6 @@ class FastScanner:
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
-        method_ms = {}
         live = sorted((t for t in tracker.tracks if t.id in usable), key=lambda t: (t.last_service, -t.score))
         for index, track in enumerate(live):
             if index and time.perf_counter()-started >= tracker.budget:
@@ -151,6 +150,13 @@ class FastScanner:
                     break
             if not found:
                 tracker._record('', track.corners, 'fast/tracked', gray, frame_id, stamp, captured_at)
+        # Keep easy crop decodes cheap (the successful path in Test 4.2/4.3).
+        # Independently search the entire frame if the heuristic missed the code.
+        if discovery_due and not any(o['payload'] for o in tracker.observations):
+            before = time.perf_counter()
+            for text, points in tracker._read(gray, downscale=True):
+                tracker._record(text, points, 'fast/full', gray, frame_id, stamp, captured_at)
+            method_ms['full'] = (time.perf_counter()-before)*1000
         self.previous, self.previous_stamp = gray, stamp
         elapsed = (time.perf_counter()-started)*1000
         self.last_stats = dict(decode_ms=elapsed, localize_ms=(localized-started)*1000,
@@ -161,7 +167,7 @@ class FastScanner:
 
 
 class RecoveryScanner:
-    """One scheduled view per job; fourth jobs always advance independent tiles."""
+    """Schedule native views and recovery; fourth jobs always advance independent tiles."""
     def __init__(self, options):
         self.options = options
         self.engine = QRScanner(**scanner_options(options))
@@ -175,19 +181,21 @@ class RecoveryScanner:
             self.model = NCNNQRDetector(confidence=options.get('ncnn_confidence', .6),
                                          threads=options.get('ncnn_threads', 1), lighting=False,
                                          tiles_per_frame=0, max_candidates=0)
-        self.job = self.cursor = self.candidate_cursor = 0
+        self.job = self.cursor = self.candidate_cursor = self.tile_rotation = 0
         self.shape = None
         self.tiles = []
         self.sweep_start = None
         self.sweep_ms = None
         self.retry = None
+        self.retry_track = None
         self.last_stats = {}
 
     def reset(self):
         self.engine.reset()
-        self.job = self.cursor = self.candidate_cursor = 0
+        self.job = self.cursor = self.candidate_cursor = self.tile_rotation = 0
         self.shape = None
         self.retry = None
+        self.retry_track = None
         self.sweep_start = self.sweep_ms = None
 
     def choose_view(self, gray, candidates, stamp):
@@ -195,6 +203,7 @@ class RecoveryScanner:
         if self.shape != gray.shape:
             self.shape, self.cursor = gray.shape, 0
             self.retry = None
+            self.retry_track = None
             grids = [tile_regions(gray.shape, edge) for edge in (640, 384, 192)]
             self.tiles = list(dict.fromkeys(region for i in range(max(map(len, grids)))
                                            for grid in grids for region in grid[i:i+1]))
@@ -229,7 +238,13 @@ class RecoveryScanner:
         tracker.sequence += 1
         tracker.observations = []
         tracker.tracks = [t for t in tracker.tracks if 0 <= stamp-t.seen < TRACK_TTL]
-        candidates = tracker.finder.find(gray)
+        next_job = self.job+1
+        retry_ready = (self.shape == gray.shape and self.retry is not None
+                       and 0 <= stamp-self.retry[1] < TRACK_TTL)
+        # A scheduled tile, overview or historical retry does not use freshly
+        # localized candidates. Spend that time on decoding instead.
+        candidates = (tracker.finder.find(gray)
+                      if next_job % 4 != 0 and next_job % 8 != 1 and not retry_ready else [])
         for points, score in candidates:
             tracker._associate(points, stamp, score=score)
         localize_ms = (time.perf_counter()-began)*1000
@@ -247,7 +262,8 @@ class RecoveryScanner:
         method_ms = {}
         before = time.perf_counter()
         if recipe:
-            track = tracker._associate(corners, stamp, refresh=False)
+            track = self.retry_track
+            self.retry_track = None
             tracker._ppm = max(.5, min(roi.shape)/(tracker.modules+8))
             # Fusion only uses recent independently located crops, not arbitrary background tiles.
             found = tracker._run(recipe, track, roi, (x1, y1), 2.)
@@ -298,9 +314,14 @@ class RecoveryScanner:
                 if time.perf_counter()-began >= tracker.budget:
                     break
         if not found and recipe is None and kind != 'overview' and self.retry is None:
-            track = tracker._associate(corners, stamp)
             if kind == 'candidate':
+                points, _ = candidates[(self.candidate_cursor-1) % len(candidates)]
+                track = tracker._associate(points, stamp, refresh=False)
                 track.crops.append(roi)
+            else:
+                # A search tile is just an image region, never a persistent QR track.
+                track = Track(0, corners, stamp, rot=self.tile_rotation)
+                self.tile_rotation += 1
             recipes = ['wechat', 'crop-up', 'rectify']
             if self.engine.lighting:
                 recipes += ['clahe', 'glare', 'shadow', 'sharpen', 'adaptive']
@@ -311,6 +332,7 @@ class RecoveryScanner:
                 recipes.append('fuse')
             self.retry = (view, stamp, recipes[track.rot % len(recipes)])
             self.retry_source = source
+            self.retry_track = track
             track.rot += 1
         # Independent proposals, even when no payload was decoded.
         for points, _ in candidates:

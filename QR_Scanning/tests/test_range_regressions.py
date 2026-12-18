@@ -19,6 +19,32 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    def test_fast_full_frame_fallback_reads_nearby_rotated_code_without_candidates(self):
+        engine = realtime.FastScanner({})
+        payload = 'nearby-rotated'
+        qr = cv2.QRCodeEncoder_create().encode(payload)
+        qr = cv2.copyMakeBorder(qr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+        patch_image = np.full((300, 300), 255, np.uint8)
+        patch_image[50:250, 50:250] = cv2.resize(qr, (200, 200), interpolation=cv2.INTER_NEAREST)
+        patch_image = cv2.warpAffine(patch_image, cv2.getRotationMatrix2D((150, 150), 35, 1),
+                                     (300, 300), borderValue=255)
+        image = np.full((1080, 1920), 170, np.uint8)
+        image[300:600, 1250:1550] = patch_image
+        with patch.object(engine.tracker.finder, 'find', return_value=[]):
+            observations = engine.observe(image, 1, 1)
+        self.assertTrue(any(o['confirmed'] and o['payload'] == payload and
+                            o['method'] == 'fast/full' for o in observations))
+
+    def test_recovery_failed_tiles_do_not_create_qr_tracks(self):
+        engine = realtime.RecoveryScanner({'budget_ms': 1000})
+        image = np.full((1080, 1920), 170, np.uint8)
+        with patch.object(engine.tracker.finder, 'find', return_value=[]), \
+                patch.object(engine.tracker, '_read', return_value=[]), \
+                patch.object(engine.tracker, '_run', return_value=[]):
+            for index in range(16):
+                engine.observe(image, index, 1 + index*.05)
+        self.assertEqual(engine.tracker.tracks, [])
+
     def test_optical_flow_builds_local_pyramids_and_preserves_coordinates(self):
         image = np.full((1080, 1920), 180, np.uint8)
         qr = cv2.resize(cv2.QRCodeEncoder_create().encode('local-flow'), (96, 96),

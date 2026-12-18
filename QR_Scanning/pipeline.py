@@ -18,7 +18,8 @@ SHM_SLOTS = 6
 DYNAMIC_KEYS = ('actual_size', 'measured_fps', 'read_and_decompress_ms', 'capture_count',
                 'capture_cpu_percent', 'last_exposure_change_monotonic', 'acquisition_ms',
                 'jpeg_decode_ms', 'shared_memory_write_ms', 'read_started_monotonic',
-                'timestamp_kind')
+                'timestamp_kind', 'capture_failures', 'jpeg_decode_failures',
+                'jpeg_frame_bytes', 'gray_conversion_ms')
 
 
 def replace_latest(channel, value):
@@ -63,13 +64,30 @@ def _attach_shm(name):
         return shared_memory.SharedMemory(name=name)
 
 
-def _enable_gray_capture(cap):
-    """Ask V4L2 for raw MJPEG bytes so we can decode straight to grayscale (skips color work)."""
+def _gray_payload(payload, mode):
+    if payload.dtype != np.uint8 or not payload.size:
+        return None
+    width, height = mode['width'], mode['height']
+    if mode['fourcc'] == 'MJPG':
+        if payload.ndim != 2 or payload.shape[0] != 1:
+            return None
+        return cv2.imdecode(payload.reshape(-1), cv2.IMREAD_GRAYSCALE)
+    if mode['fourcc'] == 'YUYV' and payload.size == width*height*2:
+        # YUYV stores the native luma in every even byte.
+        return np.ascontiguousarray(payload.reshape(height, width, 2)[:, :, 0])
+    return None
+
+
+def _enable_gray_capture(cap, mode):
+    """Probe direct JPEG decoding or packed YUYV luma without color conversion."""
+    if mode['fourcc'] not in ('MJPG', 'YUYV'):
+        return False
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
     for _ in range(3):
         ok, probe = cap.read()
-        if ok and probe is not None and probe.dtype == np.uint8 and probe.ndim == 2 and probe.shape[0] == 1:
-            if cv2.imdecode(probe.reshape(-1), cv2.IMREAD_GRAYSCALE) is not None:
+        if ok and probe is not None:
+            gray = _gray_payload(probe, mode)
+            if gray is not None and gray.shape == (mode['height'], mode['width']):
                 return True
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 1)
     return False
@@ -100,9 +118,10 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
         mode = profile['selected_mode']
         expected_size = mode['width'], mode['height']
         profile['runtime'] = runtime_inventory()
-        gray_mode = bool(options.get('gray_capture')) and _enable_gray_capture(cap)
+        gray_mode = bool(options.get('gray_capture')) and _enable_gray_capture(cap, mode)
+        jpeg_mode = gray_mode and mode['fourcc'] == 'MJPG'
         if options.get('gray_capture'):
-            print('Grayscale MJPEG capture ' + ('enabled' if gray_mode else 'unavailable; using color capture'),
+            print(f'Grayscale {mode["fourcc"]} capture ' + ('enabled' if gray_mode else 'unavailable; using color capture'),
                   file=sys.stderr, flush=True)
         if options.get('shm_name'):
             try:
@@ -111,17 +130,23 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
                 shm = None   # fall back to sending frames through the queue
         slots, slot_bytes = options.get('shm_slots', SHM_SLOTS), options.get('shm_slot_bytes', 0)
         started, count, failures = time.monotonic(), 0, 0
+        total_failures = jpeg_failures = 0
+        sample_saved = False
         cpu_started = time.process_time()
         next_control = next_profile = 0
         while stop is None or not stop.is_set():
             begin = time.monotonic()
             ok, frame = cap.read()
             acquired = time.monotonic()
+            raw = frame
             if ok and gray_mode and frame is not None:
-                frame = cv2.imdecode(frame.reshape(-1), cv2.IMREAD_GRAYSCALE)
+                frame = _gray_payload(frame, mode)
+                if jpeg_mode and (frame is None or not frame.size):
+                    jpeg_failures += 1
             end = time.monotonic()
             if not ok or frame is None or not frame.size:
                 failures += 1
+                total_failures += 1
                 if failures >= 10:
                     raise RuntimeError('USB camera stopped delivering frames')
                 time.sleep(.05)
@@ -132,11 +157,25 @@ def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=N
                 raise RuntimeError(f'Camera delivered {width}x{height}, selected {mode["width"]}x{mode["height"]}; '
                                    'select an advertised mode explicitly')
             count += 1
+            if (jpeg_mode and options.get('camera_test') and options.get('save_frames')
+                    and not sample_saved and end-started >= min(2., options.get('test_seconds', 30))):
+                directory = Path(options['save_frames'])
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / 'camera_payload.jpg').write_bytes(raw.tobytes())
+                if not cv2.imwrite(str(directory / 'camera_payload_decoded.png'), frame):
+                    raise RuntimeError('Could not save paired JPEG diagnostic image')
+                sample_saved = True
+                print(f'Saved original MJPEG payload and paired decoded image to {directory}',
+                      file=sys.stderr, flush=True)
             profile['actual_size'] = [width, height]
             profile['measured_fps'] = count / max(.001, end - started)
             profile['read_and_decompress_ms'] = round((end - begin) * 1000, 2)
             profile['acquisition_ms'] = round((acquired - begin) * 1000, 2) if gray_mode else None
-            profile['jpeg_decode_ms'] = round((end - acquired) * 1000, 2) if gray_mode else None
+            profile['jpeg_decode_ms'] = round((end - acquired) * 1000, 2) if jpeg_mode else None
+            profile['gray_conversion_ms'] = round((end - acquired) * 1000, 2) if gray_mode and not jpeg_mode else None
+            profile['capture_failures'] = total_failures
+            profile['jpeg_decode_failures'] = jpeg_failures if jpeg_mode else None
+            profile['jpeg_frame_bytes'] = raw.nbytes if jpeg_mode else None
             profile['read_started_monotonic'] = begin
             profile['timestamp_kind'] = 'read_complete_after_decompression'
             profile['gray_capture_active'] = gray_mode

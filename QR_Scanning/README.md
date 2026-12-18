@@ -340,6 +340,11 @@ python -u scanner.py --camera-test --preview --gray-capture --auto-resolution --
 
 Hold the target in view for the four-second capture. The command saves the
 untouched camera image after warm-up as `field8m/raw_camera.png`.
+When the camera supplies raw MJPEG, it also saves `camera_payload.jpg` and
+`camera_payload_decoded.png` from the same acquisition for compressed-stream
+diagnosis. The capture report distinguishes rejected reads from accepted frames.
+YUYV grayscale capture extracts the camera's luma channel directly when the
+driver supports packed output.
 
 Record lossless FFV1 video plus read-completion timestamps on the Pi:
 

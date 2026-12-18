@@ -26,7 +26,7 @@ def run(options, seconds=30, output=None, preview=False):
                     first = now
                 profile = dict(capture.profile or {})
                 samples.append({key: profile.get(key) for key in (
-                    'capture_count', 'acquisition_ms', 'jpeg_decode_ms', 'read_and_decompress_ms',
+                    'capture_count', 'acquisition_ms', 'jpeg_decode_ms', 'gray_conversion_ms', 'read_and_decompress_ms',
                     'shared_memory_write_ms', 'shared_memory_read_ms', 'queue_residence_ms')})
                 if options.get('save_frames') and not saved and now-first >= min(2., seconds):
                     directory = Path(options['save_frames'])

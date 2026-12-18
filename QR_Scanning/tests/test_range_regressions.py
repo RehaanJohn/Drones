@@ -273,6 +273,24 @@ class RangeRegressionTests(unittest.TestCase):
 
 
 class SharedFrameTests(unittest.TestCase):
+    def test_yuyv_gray_capture_extracts_luma_without_jpeg(self):
+        packed = np.array([[[10, 128], [20, 128], [30, 80], [40, 160]]], np.uint8)
+        mode = {'fourcc': 'YUYV', 'width': 4, 'height': 1}
+        gray = pipeline._gray_payload(packed, mode)
+        np.testing.assert_array_equal(gray, [[10,20,30,40]])
+        self.assertTrue(gray.flags.c_contiguous)
+        self.assertIsNone(pipeline._gray_payload(packed[:, :2], mode))
+
+    def test_mjpeg_extra_bytes_can_leave_decoded_pixels_intact(self):
+        image = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        _, encoded = cv2.imencode('.jpg', image)
+        self.assertEqual(bytes(encoded[-2:]), b'\xff\xd9')
+        padded = np.concatenate((encoded[:-2], np.full(1100, 23, np.uint8), encoded[-2:]))
+        mode = {'fourcc': 'MJPG', 'width': 16, 'height': 16}
+        ordinary = pipeline._gray_payload(encoded.reshape(1, -1), mode)
+        warned = pipeline._gray_payload(padded.reshape(1, -1), mode)
+        np.testing.assert_array_equal(warned, ordinary)
+
     def make_capture(self):
         capture = pipeline.ProcessCapture({})
         capture.slot_bytes = 16

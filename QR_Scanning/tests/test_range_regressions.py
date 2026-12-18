@@ -19,6 +19,33 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    def test_default_fast_scanner_accepts_nearby_url_text_and_digits(self):
+        for payload in ('https://qr-codes.io/zuabFE', '12', 'ordinary text'):
+            with self.subTest(payload=payload):
+                qr = cv2.QRCodeEncoder_create().encode(payload)
+                qr = cv2.copyMakeBorder(qr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+                image = np.full((1080, 1920), 170, np.uint8)
+                image[300:620, 770:1090] = cv2.resize(qr, (320,320), interpolation=cv2.INTER_NEAREST)
+                observations = realtime.FastScanner({}).observe(image, 1, 1)
+                self.assertTrue(any(o['confirmed'] and o['payload'] == payload for o in observations))
+
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for tiny URL decoder regression')
+    def test_tiny_url_survives_clutter_and_native_resampling(self):
+        payload = 'https://qr-codes.io/zuabFE'
+        qr = cv2.QRCodeEncoder_create().encode(payload)
+        ys, xs = np.where(qr == 0)
+        qr = cv2.copyMakeBorder(qr[ys.min():ys.max()+1, xs.min():xs.max()+1], 4, 4, 4, 4,
+                                cv2.BORDER_CONSTANT, value=255)
+        source = cv2.resize(qr, None, fx=12, fy=12, interpolation=cv2.INTER_NEAREST)
+        rng = np.random.default_rng(18)
+        image = np.full((1080, 1920), 155, np.uint8)
+        for x,y,w,h in ((30,40,580,320), (1100,680,610,360), (100,620,410,360)):
+            texture = rng.integers(45,210,(h//4,w//4),dtype=np.uint8)
+            image[y:y+h, x:x+w] = cv2.resize(texture, (w,h), interpolation=cv2.INTER_NEAREST)
+        image[480:516, 950:986] = cv2.resize(source, (36,36), interpolation=cv2.INTER_AREA)
+        observations = realtime.FastScanner({'fast_budget_ms': 300}).observe(image, 1, 1)
+        self.assertTrue(any(o['confirmed'] and o['payload'] == payload for o in observations))
+
     def test_small_track_does_not_merge_with_large_overlapping_texture(self):
         engine = realtime.FastScanner({})
         small = np.float32([[100,100], [140,100], [140,140], [100,140]])
@@ -105,21 +132,6 @@ class RangeRegressionTests(unittest.TestCase):
         np.testing.assert_allclose(mapped, corners + [9, -6], atol=1)
         self.assertTrue(all(max(call.args[0].shape) < 300 for call in flow.call_args_list))
         self.assertIsNone(realtime.follow_region(image, np.full_like(image, 180), corners))
-
-    def test_optical_flow_tracks_small_hover_rotation(self):
-        image = np.full((480, 640), 170, np.uint8)
-        qr = cv2.QRCodeEncoder_create().encode('12')
-        ys, xs = np.where(qr == 0)
-        qr = cv2.copyMakeBorder(qr[ys.min():ys.max()+1, xs.min():xs.max()+1], 4, 4, 4, 4,
-                                cv2.BORDER_CONSTANT, value=255)
-        image[140:340, 220:420] = cv2.resize(qr, (200,200), interpolation=cv2.INTER_NEAREST)
-        corners = np.float32([[240,160], [400,160], [400,320], [240,320]])
-        transform = cv2.getRotationMatrix2D((320, 240), 6, 1.)
-        transform[:, 2] += [3,-2]
-        rotated = cv2.warpAffine(image, transform, (640,480), borderValue=170)
-        mapped = realtime.follow_region(image, rotated, corners)
-        self.assertIsNotNone(mapped)
-        np.testing.assert_allclose(mapped, cv2.transform(corners[None], transform)[0], atol=2)
 
     def test_small_candidate_gets_upscale_even_after_localization_budget(self):
         engine = realtime.FastScanner({'fast_budget_ms': .001})

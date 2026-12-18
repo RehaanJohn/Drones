@@ -137,17 +137,6 @@ def configure(cap, profile, options):
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     controls = profile['controls']
     applied = {}
-    if options.get('image_defaults'):
-        # Opening the camera and selecting a format may change the controls.
-        controls = parse_controls(ctl(device, '--list-ctrls-menus'))
-        for name in ('brightness', 'contrast', 'gamma', 'saturation', 'sharpness'):
-            control = controls.get(name, {})
-            if 'default' in control and not control.get('inactive') and control.get('value') != control['default']:
-                try:
-                    applied[name] = set_control(device, name, control['default'], controls)
-                except RuntimeError as exc:
-                    applied[name] = {'supported': True, 'validated': False, 'error': str(exc)}
-        controls = parse_controls(ctl(device, '--list-ctrls-menus'))
     exposure = options.get('exposure_us')
     if options.get('adaptive_exposure') and exposure is None:
         exposure = 1000

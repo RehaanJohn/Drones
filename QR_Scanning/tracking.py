@@ -452,6 +452,15 @@ class TrackingDecoder:
         found = self._read(small) if try_raw else []
         if not found:
             found = self.read_highlights(small, white_fraction=.90)
+        if not found and self.owner.lighting and self.owner.use_zxing:
+            # Close, tilted pages can be dimmer than the background. Suppress
+            # isolated sensor noise and try a lower cutoff on a cheap preview.
+            small = cv2.resize(gray, (384, max(1, round(height*384/width))), interpolation=cv2.INTER_AREA)
+            small = cv2.medianBlur(small, 3)
+            for fraction in (.80, .78):
+                found = self.read_highlights(small, white_fraction=fraction)
+                if found:
+                    break
         scale = np.float32([width/small.shape[1], height/small.shape[0]])
         return [(text, points * scale) for text, points in found]
 

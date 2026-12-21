@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import scanner
+import distant
 import tracking
 import pipeline
 import realtime
@@ -19,6 +20,20 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for distant recovery')
+    def test_blurred_rotated_finder_cores_without_texture_proposals(self):
+        qr = cv2.QRCodeEncoder_create().encode('784')
+        page = cv2.resize(qr, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
+        image = np.full((360, 640), 105, np.uint8)
+        image[80:180, 320:420] = np.uint8(90 + page*.5)
+        rotation = cv2.getRotationMatrix2D((370, 130), 23, 1)
+        image = cv2.warpAffine(image, rotation, (640, 360), borderValue=105)
+        image = cv2.GaussianBlur(image, (0, 0), 1.5)
+        scores = np.zeros((45, 80), np.float32)
+        found = distant.recover_small_qr(image, scores, scanner.zxingcpp, 4, time.perf_counter()+1)
+        self.assertEqual([text for text, _ in found], ['784'])
+        np.testing.assert_allclose(found[0][1].mean(axis=0), [370, 130], atol=2)
+
     @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for distant recovery')
     def test_rotated_low_contrast_page_maps_to_native_coordinates(self):
         engine = realtime.RecoveryScanner({})

@@ -118,8 +118,14 @@ class FastScanner:
             before = time.perf_counter()
             direct = tracker._read(gray, downscale=False)
             method_ms['full'] = (time.perf_counter()-before)*1000
+            method = 'fast/full'
+            if not direct and self.engine.lighting and gray.shape[1] >= 960:
+                before = time.perf_counter()
+                direct = tracker.read_near(gray)
+                method_ms['near'] = (time.perf_counter()-before)*1000
+                method = 'fast/near'
             for text, points in direct:
-                tracker._record(text, points, 'fast/full', gray, frame_id, stamp, captured_at)
+                tracker._record(text, points, method, gray, frame_id, stamp, captured_at)
         if not discovery_due and self.previous is not None and 0 <= stamp-self.previous_stamp < TRACK_TTL:
             for track in sorted(tracker.tracks, key=fast_track_priority):
                 if usable and time.perf_counter()-started >= tracker.budget * .5:
@@ -142,7 +148,7 @@ class FastScanner:
         for points, score in candidates:
             usable.add(tracker._associate(points, stamp, score=score).id)
         localized = time.perf_counter()
-        localization_ms = (localized-started)*1000-method_ms.get('full', 0)
+        localization_ms = (localized-started)*1000-sum(method_ms.values())
         live = sorted((t for t in tracker.tracks if t.id in usable and not direct), key=fast_track_priority)
         # On alternate visits, reuse a recently decoded region first. Other
         # visits retain oldest-service ordering to discover additional codes.
@@ -335,10 +341,7 @@ class RecoveryScanner:
         # entire image at a smaller scale before spending time on tiny crops.
         if kind == 'overview' and not found and self.model is None and gray.shape[1] >= 960:
             before = time.perf_counter()
-            height, width = gray.shape
-            small = cv2.resize(gray, (640, max(1, round(height*640/width))), interpolation=cv2.INTER_AREA)
-            scale = np.float32([width/small.shape[1], height/small.shape[0]])
-            found = [(text, points * scale) for text, points in tracker._read(small)]
+            found = tracker.read_near(gray, try_raw=True)
             method_ms['near'] = (time.perf_counter()-before)*1000
             for text, points in found:
                 tracker._record(text, points, 'recovery/near', gray, frame_id, stamp, captured_at)

@@ -783,7 +783,7 @@ def make_parser():
     display.add_argument('--preview', action='store_true', help='Show live camera even in competition mode')
     parser.add_argument("--no-resolve-links", action="store_true", help="Log QR URLs without fetching their text")
     parser.add_argument("--diagnostics", action="store_true", help="Show diagnostic test controls and quality metrics; competition prints statistics only")
-    parser.add_argument('--scan-debug', action='store_true', help='Readable realtime camera and decoder reports every two seconds')
+    parser.add_argument('--scan-debug', action='store_true', help='Realtime reports and up to 10 automatic PNGs under captures/ outside competition mode')
     parser.add_argument('--diagnostics-dir', type=Path, help='Parent directory for timestamped diagnostic runs, trials and snapshots')
     parser.add_argument('--expected-payload', help='Ground truth for diagnostic evaluation only; never sent to decoder')
     parser.add_argument('--condition', default='baseline', help='Diagnostic condition label, e.g. sunlight/shadow/motion')
@@ -871,8 +871,13 @@ def main(argv=None):
                           f'{cv2.videoio_registry.getBackendName(device.backend).lower()}')
             return 0
         args.output.parent.mkdir(parents=True, exist_ok=True)
+        auto_snapshots = args.scan_debug and not args.competition and args.save_frames is None
+        if auto_snapshots:
+            args.save_frames = Path(__file__).resolve().parent / 'captures' / datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        snapshots_left = 10 if auto_snapshots else None
         if args.save_frames:
             args.save_frames.mkdir(parents=True, exist_ok=True)
+            print(f'[snapshot] directory={args.save_frames.resolve()}', file=sys.stderr, flush=True)
         detector = None if realtime else QRScanner(tile_size=args.tile_size, tiles_per_frame=args.tiles_per_frame,
                              use_zxing=not args.no_zxing, lighting=not args.no_lighting,
                              budget_ms=args.budget_ms, modules=args.qr_modules,
@@ -1012,12 +1017,10 @@ def main(argv=None):
                             print(scan_report(stats, previous_counts, count), file=sys.stderr, flush=True)
                         if args.diagnostics:
                             print('Diagnostics ' + json.dumps(stats), file=sys.stderr, flush=True)
-                        if args.save_frames:
-                            if args.scan_debug:
-                                filename = captured.strftime('%Y%m%d_%H%M%S_%f') + '.png'
-                                print(f'[snapshot] frame={count} queued={args.save_frames / filename}',
-                                      file=sys.stderr, flush=True)
+                        if args.save_frames and snapshots_left != 0:
                             output.submit([], (captured, frame))
+                            if auto_snapshots:
+                                snapshots_left -= 1
                     if linux and realtime and diagnostic is None and preview is not None and now >= next_preview:
                         # Keep expensive VNC display work out of the capture/submit path.
                         display = _component('pipeline').live_overlay(

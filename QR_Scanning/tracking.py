@@ -443,15 +443,26 @@ class TrackingDecoder:
             return [(text, points.reshape(-1, 2)[:4].astype(np.float32))]
         return []
 
-    def read_highlights(self, gray):
+    def read_near(self, gray, *, try_raw=False):
+        """Average camera noise before separating pale ink from bright paper."""
+        height, width = gray.shape
+        if width < 960 or not (try_raw or (self.owner.lighting and self.owner.use_zxing)):
+            return []
+        small = cv2.resize(gray, (640, max(1, round(height*640/width))), interpolation=cv2.INTER_AREA)
+        found = self._read(small) if try_raw else []
+        if not found:
+            found = self.read_highlights(small, white_fraction=.90)
+        scale = np.float32([width/small.shape[1], height/small.shape[0]])
+        return [(text, points * scale) for text, points in found]
+
+    def read_highlights(self, gray, white_fraction=.95):
         """Separate washed-out ink from the white end of a bright page."""
         if not self.owner.lighting or not self.owner.use_zxing:
             return []
         white = float(np.percentile(gray[::4, ::4], 99))
         if white < 180:
             return []
-        # Preserve native edges. Downsampling first can erase thin finder rings.
-        binary = cv2.threshold(gray, round(.95 * white), 255, cv2.THRESH_BINARY)[1]
+        binary = cv2.threshold(gray, round(white_fraction * white), 255, cv2.THRESH_BINARY)[1]
         return self._read(binary)
 
     def read_distant(self, gray, deadline):
@@ -677,6 +688,9 @@ class TrackingDecoder:
             found = self._read(gray, downscale=True)
             self.full_ms = .7 * self.full_ms + .3 * (time.perf_counter() - began) * 1000
             method = 'full'
+            if not found and time.perf_counter() < deadline:
+                method = 'full/near'
+                found = self.read_near(gray)
             if not found and time.perf_counter() < deadline:
                 method = 'full/distant'
                 found = self.read_distant(gray, deadline)

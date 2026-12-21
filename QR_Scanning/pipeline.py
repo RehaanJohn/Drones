@@ -3,8 +3,10 @@ from collections import deque
 import datetime
 import json
 import multiprocessing as mp
+import os
 from pathlib import Path
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -93,7 +95,34 @@ def _enable_gray_capture(cap, mode):
     return False
 
 
+def _forward_camera_errors(source, destination):
+    padding = re.compile(rb'Corrupt JPEG data: [0-9]+ extraneous bytes before marker 0xd9')
+    with source, destination:
+        for line in source:
+            if not padding.fullmatch(line.rstrip(b'\r\n')):
+                destination.write(line)
+                destination.flush()
+
+
 def _linux_capture(options, channel, commands, slot_locks, slot_versions, stop=None):
+    # libjpeg writes to native fd 2, bypassing Python's stderr. Filter only
+    # in this dedicated camera child, including the initial probe frame.
+    read_fd, write_fd = os.pipe()
+    original = os.dup(2)
+    forwarder = threading.Thread(target=_forward_camera_errors, daemon=True,
+                                args=(os.fdopen(read_fd, 'rb'), os.fdopen(os.dup(original), 'wb')))
+    forwarder.start()
+    try:
+        os.dup2(write_fd, 2)
+        os.close(write_fd)
+        _capture_frames(options, channel, commands, slot_locks, slot_versions, stop)
+    finally:
+        os.dup2(original, 2)
+        os.close(original)
+        forwarder.join(timeout=1)
+
+
+def _capture_frames(options, channel, commands, slot_locks, slot_versions, stop):
     # Imported only inside the spawned child; the parent can terminate any stalled native call.
     if __package__:
         from . import linux_camera
@@ -564,6 +593,7 @@ class OutputWorker:
                     path = Path(self.save_frames) / (stamp.strftime('%Y%m%d_%H%M%S_%f') + '.png')
                     if not cv2.imwrite(str(path), image):
                         raise OSError(f'Could not save {path}')
+                    print(f'[snapshot] saved={path.resolve()}', file=sys.stderr, flush=True)
             self.writer.cancel_pending()
         except Exception as exc:
             self.error = exc

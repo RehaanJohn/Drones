@@ -30,6 +30,28 @@ def frame(payload='https://example.com/code', width=640, height=400):
 
 
 class FastAndRecoveryTests(unittest.TestCase):
+    def test_only_jpeg_padding_warning_is_filtered(self):
+        class Buffer(io.BytesIO):
+            def close(self):
+                self.saved = self.getvalue()
+                super().close()
+        other = b'Corrupt JPEG data: premature end of data segment\nCamera retry 1/3\n'
+        source = io.BytesIO(b'Corrupt JPEG data: 1596 extraneous bytes before marker 0xd9\n' + other)
+        output = Buffer()
+        pipeline._forward_camera_errors(source, output)
+        self.assertEqual(output.saved, other)
+
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for near recovery')
+    def test_near_threshold_recovers_faint_ink_and_maps_coordinates(self):
+        gray = np.full((1080, 1920), 75, np.uint8)
+        qr = cv2.QRCodeEncoder_create().encode('32')
+        page = np.where(qr, 245, 210).astype(np.uint8)
+        gray[210:810, 660:1260] = cv2.resize(page, (600, 600), interpolation=cv2.INTER_NEAREST)
+        engine = realtime.FastScanner({})
+        text, points = engine.tracker.read_near(gray)[0]
+        self.assertEqual(text, '32')
+        np.testing.assert_allclose(points.mean(axis=0), [960, 510], atol=4)
+
     @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for highlight recovery')
     def test_washed_out_print_against_dark_background(self):
         image = np.full((480, 640), 70, np.uint8)

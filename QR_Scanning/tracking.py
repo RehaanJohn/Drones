@@ -473,7 +473,8 @@ class TrackingDecoder:
         else:
             from distant import recover_small_qr
         return recover_small_qr(gray, self.finder.edge_scores(gray), self.zxing,
-                                self.finder.max_candidates, deadline)
+                                self.finder.max_candidates, deadline,
+                                read=self._read if self.owner.lighting else None)
 
     def _read_wechat(self, image, scale=1.0):
         self.owner.detector.setScaleFactor(scale)

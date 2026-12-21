@@ -19,6 +19,24 @@ from benchmark import synthetic_cases
 
 
 class RangeRegressionTests(unittest.TestCase):
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for distant recovery')
+    def test_rotated_low_contrast_page_maps_to_native_coordinates(self):
+        engine = realtime.RecoveryScanner({})
+        for payload in ('055', 'https://example.com'):
+            with self.subTest(payload=payload):
+                qr = cv2.QRCodeEncoder_create().encode(payload)
+                source = cv2.resize(qr, None, fx=16, fy=16, interpolation=cv2.INTER_NEAREST)
+                page = cv2.resize(source, (60, 60), interpolation=cv2.INTER_AREA)
+                image = np.full((360, 640), 75, np.uint8)
+                image[100:160, 340:400] = np.uint8(180 + page*.25)
+                rotation = cv2.getRotationMatrix2D((370, 130), 32, 1)
+                image = cv2.warpAffine(image, rotation, (640, 360), borderValue=75)
+                original = image.copy()
+                found = engine.tracker.read_distant(image, time.perf_counter()+1)
+                self.assertEqual([text for text, _ in found], [payload])
+                np.testing.assert_allclose(found[0][1].mean(axis=0), [370, 130], atol=2)
+                np.testing.assert_array_equal(image, original)
+
     def test_default_fast_scanner_accepts_nearby_url_text_and_digits(self):
         for payload in ('https://qr-codes.io/zuabFE', '12', 'ordinary text'):
             with self.subTest(payload=payload):

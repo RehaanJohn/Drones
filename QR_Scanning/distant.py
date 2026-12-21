@@ -1,4 +1,4 @@
-"""Recover small version-1 symbols when the native QR detector misses them."""
+"""Recover distant symbols using local contrast and version-1 grid sampling."""
 from itertools import combinations
 import time
 
@@ -117,16 +117,44 @@ def _sample(crop, origin, axes, zxing, deadline):
     return None
 
 
-def recover_small_qr(gray, scores, zxing, limit, deadline):
-    for crop, offset in _regions(gray, scores, limit):
+def _upscaled_views(crop):
+    """Try uniform bright paper first, then compensate for uneven glare."""
+    enlarged = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_LANCZOS4)
+    white = float(np.percentile(enlarged[::2, ::2], 98))
+    for fraction in (.90, .96):
+        yield cv2.threshold(enlarged, round(white*fraction), 255, cv2.THRESH_BINARY)[1]
+    # Estimate the local ink and paper levels over several modules. A bias
+    # toward paper keeps faint dark strokes intact under a moving reflection.
+    for size, weight in ((25, .8), (11, .65)):
+        kernel = np.ones((size, size), np.uint8)
+        paper = cv2.dilate(enlarged, kernel)
+        ink = cv2.erode(enlarged, kernel)
+        threshold = cv2.addWeighted(paper, weight, ink, 1-weight, 0)
+        yield cv2.compare(enlarged, threshold, cv2.CMP_GT)
+
+
+def recover_small_qr(gray, scores, zxing, limit, deadline, read=None):
+    for index, (crop, offset) in enumerate(_regions(gray, scores, limit)):
         if time.perf_counter() >= deadline:
             break
         triangle = _triangle(_finders(crop))
-        if triangle is None:
+        if triangle is not None:
+            origin, axes = triangle
+            text = _sample(crop, origin, axes, zxing, deadline)
+            if text:
+                corners = np.float32([[-.25, -.25], [1.25, -.25], [1.25, 1.25], [-.25, 1.25]])
+                return [(text, origin + offset + corners @ axes)]
+        # A tilted or larger symbol can extend beyond the finder crop.
+        # Bound the extra work to two expanded regions on the Pi.
+        if read is None or index >= 2 or time.perf_counter() >= deadline:
             continue
-        origin, axes = triangle
-        text = _sample(crop, origin, axes, zxing, deadline)
-        if text:
-            corners = np.float32([[-.25, -.25], [1.25, -.25], [1.25, 1.25], [-.25, 1.25]])
-            return [(text, origin + offset + corners @ axes)]
+        x, y = offset.astype(int)
+        left, top = max(0, x-40), max(0, y-40)
+        region = gray[top:y+crop.shape[0]+40, left:x+crop.shape[1]+40]
+        for view in _upscaled_views(region):
+            if time.perf_counter() >= deadline:
+                return []
+            found = read(view)
+            if found:
+                return [(text, points/2 + (left, top)) for text, points in found]
     return []

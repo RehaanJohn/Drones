@@ -443,6 +443,17 @@ class TrackingDecoder:
             return [(text, points.reshape(-1, 2)[:4].astype(np.float32))]
         return []
 
+    def read_highlights(self, gray):
+        """Separate washed-out ink from the white end of a bright page."""
+        if not self.owner.lighting or not self.owner.use_zxing:
+            return []
+        white = float(np.percentile(gray[::4, ::4], 99))
+        if white < 180:
+            return []
+        # Preserve native edges. Downsampling first can erase thin finder rings.
+        binary = cv2.threshold(gray, round(.95 * white), 255, cv2.THRESH_BINARY)[1]
+        return self._read(binary)
+
     def read_distant(self, gray, deadline):
         if not self.owner.use_zxing or not self.finder.max_candidates or min(gray.shape) < 32:
             return []
@@ -669,6 +680,9 @@ class TrackingDecoder:
             if not found and time.perf_counter() < deadline:
                 method = 'full/distant'
                 found = self.read_distant(gray, deadline)
+            if not found and time.perf_counter() < deadline:
+                method = 'full/highlights'
+                found = self.read_highlights(gray)
             if not found and (not self.owner.use_zxing or time.perf_counter() < deadline):
                 method = 'full/wechat'
                 found = self._read_wechat(gray, min(1., self.owner.tile_size / max(gray.shape)))

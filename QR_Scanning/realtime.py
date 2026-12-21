@@ -351,6 +351,13 @@ class RecoveryScanner:
             method_ms['distant'] = (time.perf_counter()-before)*1000
             for text, points in found:
                 tracker._record(text, points, 'recovery/distant', gray, frame_id, stamp, captured_at)
+        if (kind == 'overview' and not found and self.engine.lighting and self.engine.use_zxing
+                and time.perf_counter()-began < tracker.budget):
+            before = time.perf_counter()
+            found = tracker.read_highlights(gray)
+            method_ms['highlights'] = (time.perf_counter()-before)*1000
+            for text, points in found:
+                tracker._record(text, points, 'recovery/highlights', gray, frame_id, stamp, captured_at)
         if (kind == 'overview' and not found and self.model is None
                 and time.perf_counter()-began < tracker.budget):
             before = time.perf_counter()

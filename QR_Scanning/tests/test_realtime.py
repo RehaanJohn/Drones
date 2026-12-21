@@ -30,6 +30,18 @@ def frame(payload='https://example.com/code', width=640, height=400):
 
 
 class FastAndRecoveryTests(unittest.TestCase):
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for highlight recovery')
+    def test_washed_out_print_against_dark_background(self):
+        image = np.full((480, 640), 70, np.uint8)
+        qr = cv2.QRCodeEncoder_create().encode('07')
+        page = np.where(qr, 250, 230).astype(np.uint8)
+        image[100:300, 200:400] = cv2.resize(page, (200, 200), interpolation=cv2.INTER_NEAREST)
+        engine = realtime.RecoveryScanner({})
+        self.assertEqual(engine.tracker.read_highlights(image)[0][0], '07')
+        self.assertTrue(any(o['confirmed'] and o['payload'] == '07' for o in engine.observe(image, 1, 1)))
+        engine.engine.lighting = False
+        self.assertEqual(engine.tracker.read_highlights(image), [])
+
     def test_near_retry_maps_resized_qr_to_native_frame(self):
         engine = realtime.RecoveryScanner({})
         image = cv2.resize(frame('07'), (1920, 1200), interpolation=cv2.INTER_NEAREST)

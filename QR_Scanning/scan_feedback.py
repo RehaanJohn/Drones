@@ -120,7 +120,7 @@ class ScanFeedback:
             cv2.putText(canvas, detail, (x+14, y+88), cv2.FONT_HERSHEY_SIMPLEX, .5, (12,40,12), 1, cv2.LINE_AA)
         color = green if self.status == 'ok' else (70,190,255) if self.status in ('resolving','resolution_failed') else (190,190,190)
         title = {'waiting':'READY TO SCAN', 'resolving':'QR SCANNED | FETCHING CONTENT',
-                 'ok':'QR CONTENT', 'resolution_failed':'QR SCANNED | CONTENT UNAVAILABLE',
+                 'ok':'QR SCANNED | CONTENT', 'resolution_failed':'QR SCANNED | CONTENT UNAVAILABLE',
                  'decoded_only':'QR PAYLOAD | LINK LOOKUP DISABLED'}.get(self.status, 'QR RESULT')
         text = self.content if self.content is not None else self.error if self.error else (
             'Fetching the page text. Camera scanning continues.' if self.status == 'resolving'

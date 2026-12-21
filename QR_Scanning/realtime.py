@@ -3,7 +3,7 @@
 Only frame notifications and small results use queues. Native grayscale pixels
 cross processes in a generation-checked shared ring. Ground truth is never input.
 """
-from collections import deque
+from collections import Counter, deque
 import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
@@ -331,6 +331,17 @@ class RecoveryScanner:
             method_ms['candidate_recovery'] = (time.perf_counter()-before)*1000
             for text, points in found:
                 tracker._record(text, points, 'recovery/candidate/enhanced', gray, frame_id, stamp, captured_at)
+        # Large nearby symbols can merge with background texture. Retry the
+        # entire image at a smaller scale before spending time on tiny crops.
+        if kind == 'overview' and not found and self.model is None and gray.shape[1] >= 960:
+            before = time.perf_counter()
+            height, width = gray.shape
+            small = cv2.resize(gray, (640, max(1, round(height*640/width))), interpolation=cv2.INTER_AREA)
+            scale = np.float32([width/small.shape[1], height/small.shape[0]])
+            found = [(text, points * scale) for text, points in tracker._read(small)]
+            method_ms['near'] = (time.perf_counter()-before)*1000
+            for text, points in found:
+                tracker._record(text, points, 'recovery/near', gray, frame_id, stamp, captured_at)
         # Also check halfway between overviews on a fresh frame. Keep the
         # scheduled tile read above and never resample a historical retry.
         distant_due = kind == 'overview' or (kind == 'tile' and self.job % 8 == 4)
@@ -340,7 +351,8 @@ class RecoveryScanner:
             method_ms['distant'] = (time.perf_counter()-before)*1000
             for text, points in found:
                 tracker._record(text, points, 'recovery/distant', gray, frame_id, stamp, captured_at)
-        if kind == 'overview' and not found and self.model is None:
+        if (kind == 'overview' and not found and self.model is None
+                and time.perf_counter()-began < tracker.budget):
             before = time.perf_counter()
             for index, points in enumerate(finder_pattern_regions(gray, tracker.finder.max_candidates)):
                 if index and time.perf_counter()-began >= tracker.budget:
@@ -467,6 +479,11 @@ def _analysis_process(kind, options, name, slot_bytes, locks, versions, inputs,
     shm = _attach_shm(name)
     try:
         engine = FastScanner(options) if kind == 'fast' else RecoveryScanner(options)
+        debug = options.get('scan_debug') or options.get('diagnostics')
+        if debug:
+            engine.tracker.read_counts = Counter()
+            totals = Counter()
+            attempts = Counter()
         updates.put(([], {'worker': kind, 'ready': True}))
         minimum_stamp = None
         started, count = time.monotonic(), 0
@@ -545,6 +562,24 @@ def _analysis_process(kind, options, name, slot_bytes, locks, versions, inputs,
                          completed_monotonic=completed, processed_frames=[dict(frame_id=sequence,
                          capture_monotonic=stamp, result_monotonic=completed,
                          latency_ms=(completed-stamp)*1000, decode_ms=engine.last_stats['decode_ms'])])
+            if debug:
+                # Queues retain only the latest update. Count in the worker so
+                # an unsuccessful or very brief read survives until reporting.
+                attempts.update(stats['method_ms'].keys())
+                totals['jobs'] += 1
+                totals['over_budget'] += int(stats['budget_overrun_ms'] > 0)
+                totals['regions'] += sum(not o['payload'] for o in observations)
+                totals['decoded'] += sum(bool(o['payload']) for o in observations)
+                totals['confirmed'] += sum(o['confirmed'] for o in observations)
+                stats['scan_counts'] = dict(totals, **engine.tracker.read_counts)
+                stats['attempts'] = dict(attempts)
+                if observations:
+                    region = max(observations, key=lambda o: (bool(o['payload']), o['quality']['score']))
+                    if region['corners'] is not None:
+                        points = np.asarray(region['corners'])
+                        stats['region'] = dict(center=points.mean(axis=0).round().astype(int).tolist(),
+                                               size=np.ptp(points, axis=0).round().astype(int).tolist(),
+                                               method=region['method'], quality=region['quality'])
             replace_latest(updates, (observations, stats))
             stop.wait(max(0, options.get('interval', 0)-(time.monotonic()-begin)))
     except Exception as exc:

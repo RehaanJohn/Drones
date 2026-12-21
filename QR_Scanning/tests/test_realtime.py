@@ -30,6 +30,38 @@ def frame(payload='https://example.com/code', width=640, height=400):
 
 
 class FastAndRecoveryTests(unittest.TestCase):
+    def test_near_retry_maps_resized_qr_to_native_frame(self):
+        engine = realtime.RecoveryScanner({})
+        image = cv2.resize(frame('07'), (1920, 1200), interpolation=cv2.INTER_NEAREST)
+        read = engine.tracker._read
+        def miss_native(view, **kwargs):
+            return [] if view.shape == image.shape else read(view, **kwargs)
+        with patch.object(engine.tracker, '_read', side_effect=miss_native):
+            result = engine.observe(image, 1, 1)[0]
+        self.assertEqual(result['method'], 'recovery/near')
+        self.assertEqual(result['payload'], '07')
+        np.testing.assert_allclose(np.mean(result['corners'], axis=0), [630, 570], atol=5)
+
+    def test_debug_worker_reports_only_new_jobs(self):
+        image = frame('07')
+        with realtime.ProcessDecoder(dict(width=640, height=400, scan_debug=True)) as worker:
+            worker.wait_ready(timeout=15)
+            started = time.monotonic()
+            worker.submit(((1, started, datetime.datetime.now().astimezone(), image),))
+            self.assertEqual(worker.confirmed.get(timeout=10)['payload'], '07')
+            while time.monotonic()-started < 10:
+                worker.poll()
+                if any('scan_counts' in w for w in worker.workers_stats.values()):
+                    break
+                time.sleep(.01)
+            stats = dict(worker.stats, delivered_fps=1, dark_pct=0, bright_pct=0,
+                         **scanner.frame_metrics(image))
+            previous = {}
+            report = scanner.scan_report(stats, previous, 1)
+            self.assertIn('confirmed=1', report)
+            self.assertIn('decoder_calls=', report)
+            self.assertIn('no new worker reports', scanner.scan_report(stats, previous, 2))
+
     def test_fast_decode_never_calls_wechat_and_uses_actual_payload(self):
         engine = realtime.FastScanner({})
         with patch.object(engine.engine.detector, 'detectAndDecode', side_effect=AssertionError('Heavy path in fast worker')):

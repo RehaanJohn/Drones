@@ -351,6 +351,7 @@ class TrackingDecoder:
         self.observations = []
         self.full_ms = 0.0     # moving average cost of one native full-frame ZXing pass
         self._ppm = 5.0
+        self.read_counts = None
 
     def reset(self):
         self.tracks.clear()
@@ -416,15 +417,22 @@ class TrackingDecoder:
     # ---------------------------------------------------------------- decoding
     def _read(self, image, binarizer=None, downscale=False):
         """Decode one image. Returns [(text, 4x2 corners in image coordinates)]."""
+        if self.read_counts is not None:
+            self.read_counts['reads'] += 1
         if self.owner.use_zxing:
             options = dict(formats=self.zxing.BarcodeFormat.QRCode, try_rotate=False,
                            try_downscale=downscale, try_invert=self.invert,
                            text_mode=self.zxing.TextMode.Plain)
             if binarizer is not None:
                 options['binarizer'] = binarizer
+            if self.read_counts is not None:
+                options['return_errors'] = True
             found = []
             for result in self.zxing.read_barcodes(np.ascontiguousarray(image), **options):
                 if not result.valid or not result.text:
+                    if self.read_counts is not None:
+                        reason = str(result.error.type) if result.error else 'empty'
+                        self.read_counts[reason] += 1
                     continue
                 p = result.position
                 found.append((result.text, np.float32([[q.x, q.y] for q in

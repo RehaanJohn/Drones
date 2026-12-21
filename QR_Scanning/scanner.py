@@ -531,6 +531,48 @@ def frame_metrics(frame):
             'image_std': round(float(gray.std()), 2)}
 
 
+def scan_report(stats, previous, frame_id):
+    """Readable two-second deltas from cumulative worker counters."""
+    camera = stats.get('camera', {})
+    lines = [f"[camera] frame={frame_id} size={camera.get('actual_size')} "
+             f"capture={camera.get('measured_fps', 0):.1f}fps delivered={stats['delivered_fps']}fps "
+             f"capture_failures={camera.get('capture_failures')} jpeg_decode_failures={camera.get('jpeg_decode_failures')} "
+             f"queue_drops={camera.get('capture_queue_drops')}"]
+    lines.append(f"[image] mean={stats['image_mean']} range={stats['image_min']}..{stats['image_max']} "
+                 f"std={stats['image_std']} clipped_dark={stats['dark_pct']:.1f}% clipped_bright={stats['bright_pct']:.1f}%")
+    for name, worker in stats.get('workers', {}).items():
+        counts = worker.get('scan_counts')
+        if not counts:
+            continue
+        current = {**counts, **worker['attempts']}
+        old = previous.get(name, {})
+        delta = {key: value-old.get(key, 0) for key, value in current.items()}
+        previous[name] = current
+        if not delta['jobs']:
+            lines.append(f"[{name}] no new worker reports")
+            continue
+        state = 'confirmed' if delta['confirmed'] else 'no payload'
+        if delta['decoded'] and not delta['confirmed']:
+            state = 'decoded, awaiting confirmation'
+        attempts = ' '.join(f'{key}={delta[key]}' for key in worker['attempts'] if delta[key])
+        errors = ' '.join(f'{key}={delta[key]}' for key in counts
+                          if (key.startswith('ErrorType.') or key == 'empty') and delta[key])
+        lines.append(f"[{name}] {state} jobs={delta['jobs']} regions_without_payload={delta['regions']} "
+                     f"decoded={delta['decoded']} confirmed={delta['confirmed']} over_budget={delta['over_budget']} "
+                     f"p95={worker['worker_p95_ms']:.0f}ms")
+        timing = ' '.join(f'{key}={ms:.1f}ms' for key, ms in worker['method_ms'].items())
+        lines.append(f"[{name} passes] {attempts} decoder_calls={delta.get('reads', 0)} {errors}".rstrip())
+        lines.append(f"[{name} latest] frame={worker['frame_id']} age={worker['frame_age_ms']:.0f}ms "
+                     f"localize={worker['localize_ms']:.1f}ms {timing}".rstrip())
+        region = worker.get('region')
+        if region:
+            quality = region['quality']
+            lines.append(f"[{name} region] frame={worker['frame_id']} method={region['method']} "
+                         f"center={region['center']} size={region['size']}px contrast={quality['contrast']} "
+                         f"sharpness={quality['sharpness']} bright={quality['bright_fraction']:.1%}")
+    return '\n'.join(lines)
+
+
 def camera_test(args):
     """Show and optionally save raw frames without running any decoder workers."""
     cap = open_camera(args.camera, args.backend, True, args.camera_name)
@@ -741,6 +783,7 @@ def make_parser():
     display.add_argument('--preview', action='store_true', help='Show live camera even in competition mode')
     parser.add_argument("--no-resolve-links", action="store_true", help="Log QR URLs without fetching their text")
     parser.add_argument("--diagnostics", action="store_true", help="Show diagnostic test controls and quality metrics; competition prints statistics only")
+    parser.add_argument('--scan-debug', action='store_true', help='Readable realtime camera and decoder reports every two seconds')
     parser.add_argument('--diagnostics-dir', type=Path, help='Parent directory for timestamped diagnostic runs, trials and snapshots')
     parser.add_argument('--expected-payload', help='Ground truth for diagnostic evaluation only; never sent to decoder')
     parser.add_argument('--condition', default='baseline', help='Diagnostic condition label, e.g. sunlight/shadow/motion')
@@ -782,6 +825,8 @@ def main(argv=None):
             parser.error(f'--{name} must be finite')
     linux = sys.platform.startswith('linux')
     realtime = args.pipeline == 'realtime' or (args.pipeline == 'auto' and linux)
+    if args.scan_debug and not realtime:
+        parser.error('--scan-debug requires --pipeline realtime')
     if realtime:
         cv2.setNumThreads(1)
     if not math.isfinite(args.fast_budget_ms) or args.fast_budget_ms <= 0 or not math.isfinite(args.test_seconds) or args.test_seconds <= 0:
@@ -870,6 +915,7 @@ def main(argv=None):
                 next_preview = 0
                 next_report, count, started, cpu_started = 0, 0, time.monotonic(), time.process_time()
                 profile_saved = False
+                previous_counts = {}
                 reported_mode = None
                 while True:
                     frame, age_ms, captured = capture.read()
@@ -936,6 +982,16 @@ def main(argv=None):
                                      output_drops=output.dropped, result_drops=decoder.dropped_results,
                                      **(system_metrics() if args.diagnostics else {}))
                         if linux and capture.profile:
+                            if args.scan_debug and count == 1:
+                                controls = capture.profile.get('controls', {})
+                                values = {key: controls[key].get('value') for key in
+                                          ('brightness', 'contrast', 'gamma', 'sharpness', 'saturation',
+                                           'gain', 'exposure_auto', 'exposure_absolute') if key in controls}
+                                print(f"[camera] device={capture.profile.get('device')} "
+                                      f"mode={capture.profile.get('selected_mode')} initial_controls={values} "
+                                      f"applied={capture.profile.get('applied_controls')} "
+                                      f"zxing={zxingcpp is not None and not args.no_zxing} "
+                                      f"confirm_frames={args.confirm_frames}", file=sys.stderr, flush=True)
                             stats['camera'] = {key: value for key, value in capture.profile.items()
                                                if key not in ('info', 'formats_raw', 'modes', 'controls')}
                             if args.profile_dir and not profile_saved and elapsed >= 2:
@@ -947,10 +1003,20 @@ def main(argv=None):
                                         print(f'Camera control {name} was not applied: {result}', file=sys.stderr)
                                 if abs(capture.profile['selected_mode']['fps'] - args.fps) > .1:
                                     print(f'Camera advertised FPS differs from request: {capture.profile["selected_mode"]}', file=sys.stderr)
-                        if args.diagnostics:
+                        if args.diagnostics or args.scan_debug:
                             stats.update(frame_metrics(frame))
+                        if args.scan_debug:
+                            sample = grayscale(frame)[::4, ::4]
+                            stats.update(dark_pct=100*float(np.mean(sample <= 5)),
+                                         bright_pct=100*float(np.mean(sample >= 250)))
+                            print(scan_report(stats, previous_counts, count), file=sys.stderr, flush=True)
+                        if args.diagnostics:
                             print('Diagnostics ' + json.dumps(stats), file=sys.stderr, flush=True)
                         if args.save_frames:
+                            if args.scan_debug:
+                                filename = captured.strftime('%Y%m%d_%H%M%S_%f') + '.png'
+                                print(f'[snapshot] frame={count} queued={args.save_frames / filename}',
+                                      file=sys.stderr, flush=True)
                             output.submit([], (captured, frame))
                     if linux and realtime and diagnostic is None and preview is not None and now >= next_preview:
                         # Keep expensive VNC display work out of the capture/submit path.

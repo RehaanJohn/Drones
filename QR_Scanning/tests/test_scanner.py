@@ -340,6 +340,41 @@ class ScannerTests(unittest.TestCase):
             scanner.configure_camera(Mock(), scanner.make_parser().parse_args([]))
         log.assert_not_called()
 
+    def test_preview_capture_saves_native_pixels_and_metadata_on_exit(self):
+        stamp = scanner.datetime.datetime.now().astimezone()
+        for action in ('click', 'key', 'outside'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                preview = scanner.Preview()
+                preview.manual_dir = Path(directory)
+                source = np.full((1080, 1920), 137, np.uint8)
+                display = np.zeros((714, 960, 3), np.uint8)
+
+                def wait(delay):
+                    if action == 'key':
+                        return ord('c')
+                    x = 900 if action == 'click' else 40
+                    callback.call_args.args[1](cv2.EVENT_LBUTTONDOWN, x, 690, 0, None)
+                    return ord('q')
+
+                with patch.object(cv2, 'namedWindow'), patch.object(cv2, 'resizeWindow'), \
+                        patch.object(cv2, 'setMouseCallback') as callback, patch.object(cv2, 'imshow'), \
+                        patch.object(cv2, 'waitKey', side_effect=wait), patch.object(cv2, 'destroyWindow'), \
+                        patch.object(cv2, 'getWindowProperty', return_value=1):
+                    preview.show(display, source, stamp, 73)
+                    source.fill(0)
+                    preview.close()
+                photos = list(Path(directory).rglob('*.png'))
+                if action == 'outside':
+                    self.assertEqual(photos, [])
+                    continue
+                self.assertEqual(len(photos), 1)
+                saved = cv2.imread(str(photos[0]), cv2.IMREAD_UNCHANGED)
+                self.assertEqual(saved.shape, (1080, 1920))
+                self.assertTrue(np.all(saved == 137))
+                metadata = json.loads(photos[0].with_suffix('.json').read_text())
+                self.assertEqual(metadata['frame_id'], 73)
+                self.assertEqual(metadata['captured_at'], stamp.isoformat())
+
     def test_preview_passes_original_frame_and_quits_on_q(self):
         frame = np.zeros((1080, 1920, 3), np.uint8)
         with patch.object(cv2, 'namedWindow'), patch.object(cv2, 'resizeWindow'), patch.object(cv2, 'imshow') as show, patch.object(cv2, 'waitKey', return_value=ord('q')), patch.object(cv2, 'destroyWindow') as destroy:

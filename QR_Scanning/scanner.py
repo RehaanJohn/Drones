@@ -1,5 +1,6 @@
 """QR scanner with a live preview, readable scan logs, and background link lookup."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import importlib
 import json
@@ -674,6 +675,18 @@ class LatestFrameCapture:
                   file=sys.stderr, flush=True)
 
 
+def save_manual_capture(directory, frame, captured, frame_id):
+    folder = directory / captured.strftime('%Y-%m-%d')
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f'{captured:%H%M%S_%f}_frame_{frame_id}.png'
+    if not cv2.imwrite(str(path), frame):
+        raise OSError(f'Could not write {path}')
+    metadata = dict(captured_at=captured.isoformat(), frame_id=frame_id,
+                    width=frame.shape[1], height=frame.shape[0], **frame_metrics(frame))
+    path.with_suffix('.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+    return path
+
+
 class Preview:
     """Keep HighGUI on the main thread; resize the window, not decoder input."""
 
@@ -683,6 +696,47 @@ class Preview:
         self.opened = False
         self.last_key = -1
         self.diagnostics = False
+        self.manual_dir = Path(__file__).resolve().parent / 'captures' / 'manual'
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='manual-capture')
+        self.pending = None
+        self.capture_button = None
+        self.capture_requested = False
+        self.notice = ''
+        self.notice_until = 0
+
+    def _mouse(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and self.capture_button:
+            left, top, right, bottom = self.capture_button
+            if left <= x <= right and top <= y <= bottom:
+                self.capture_requested = True
+
+    def _capture_result(self):
+        if self.pending is None or not self.pending.done():
+            return
+        try:
+            path = self.pending.result()
+            self.notice = 'Saved'
+            print(f'[manual capture] saved={path}', file=sys.stderr, flush=True)
+        except (OSError, cv2.error) as exc:
+            self.notice = 'Save failed'
+            print(f'[manual capture] {exc}', file=sys.stderr, flush=True)
+        self.pending = None
+        self.notice_until = time.monotonic() + 1.5
+
+    def _draw_capture(self, display):
+        self._capture_result()
+        height, width = display.shape[:2]
+        self.capture_button = (width-166, height-48, width-12, height-6)
+        left, top, right, bottom = self.capture_button
+        label, color = 'Capture [C]', (195, 116, 26)
+        if self.pending is not None:
+            label, color = 'Saving...', (110, 95, 75)
+        elif time.monotonic() < self.notice_until:
+            label = self.notice
+            color = (60, 135, 30) if label == 'Saved' else (45, 45, 180)
+        cv2.rectangle(display, (left, top), (right, bottom), color, -1)
+        cv2.putText(display, label, (left+15, top+28), cv2.FONT_HERSHEY_SIMPLEX,
+                    .65, (255, 255, 255), 2, cv2.LINE_AA)
 
     def enable_diagnostics(self):
         self.diagnostics = True
@@ -693,7 +747,7 @@ class Preview:
         return {name: cv2.getTrackbarPos(name, self.NAME)
                 for name in ('brightness', 'blur', 'shadow', 'glare')}
 
-    def show(self, frame):
+    def show(self, frame, source=None, captured=None, frame_id=None):
         if not self.opened:
             try:
                 cv2.namedWindow(self.NAME, cv2.WINDOW_NORMAL)
@@ -701,15 +755,25 @@ class Preview:
                 raise RuntimeError("Preview needs GUI-enabled opencv-contrib-python. "
                                    "Install QR_Scanning/requirements.txt or use --no-preview.") from exc
             self.opened = True
+            if source is not None:
+                cv2.setMouseCallback(self.NAME, self._mouse)
             height, width = frame.shape[:2]
             cv2.resizeWindow(self.NAME, min(width, 1280), round(height * min(1, 1280 / width)))
             if self.diagnostics:
                 for name, value, maximum in [('brightness', 100, 200), ('blur', 0, 10),
                                               ('shadow', 0, 100), ('glare', 0, 100)]:
                     cv2.createTrackbar(name, self.NAME, value, maximum, lambda value: None)
+        if source is not None:
+            self._draw_capture(frame)
         cv2.imshow(self.NAME, frame)
         key = cv2.waitKey(1) & 0xFF
         self.last_key = key
+        if source is not None and (self.capture_requested or key in (ord('c'), ord('C'))):
+            self.capture_requested = False
+            if self.pending is None:
+                # Freeze the native pixels behind this preview before the next camera read.
+                self.pending = self.writer.submit(save_manual_capture, self.manual_dir,
+                                                  source.copy(), captured, frame_id)
         if key in (ord('q'), ord('Q'), 27):
             return False
         try:
@@ -718,6 +782,8 @@ class Preview:
             return False  # Some backends throw after the window's X is clicked.
 
     def close(self):
+        self.writer.shutdown(wait=True)
+        self._capture_result()
         if self.opened:
             try:
                 cv2.destroyWindow(self.NAME)
@@ -924,6 +990,7 @@ def main(argv=None):
                 reported_mode = None
                 while True:
                     frame, age_ms, captured = capture.read()
+                    native_frame = frame
                     frame_stamp = capture.captured_monotonic if linux else time.monotonic() - age_ms / 1000
                     if diagnostic is not None:
                         controls = preview.controls() if preview is not None else diagnostic.controls
@@ -932,7 +999,7 @@ def main(argv=None):
                         display = _component('pipeline').live_overlay(frame, analysis)
                         display = feedback.render(display, stats=dict(decoder.stats,
                             delivered_fps=count/max(.001, time.monotonic()-started)))
-                        if not preview.show(display):
+                        if not preview.show(display, native_frame, captured, count+1):
                             return 0
                         preview_count += 1
                     height, width = frame.shape[:2]
@@ -1027,14 +1094,14 @@ def main(argv=None):
                             frame, analysis, max_width=960)
                         display = feedback.render(display, stats=dict(decoder.stats,
                             delivered_fps=count/max(.001, time.monotonic()-started)))
-                        if not preview.show(display):
+                        if not preview.show(display, native_frame, captured, count):
                             return 0
                         preview_count += 1
                         next_preview = time.monotonic() + .125
                     if diagnostic is not None and preview is not None:
                         display_stats = dict(decoder.stats, delivered_fps=count / max(.001, now - started))
                         display = diagnostic.render(frame, display_stats, time.monotonic())
-                        if not preview.show(feedback.render(display, stats=display_stats)):
+                        if not preview.show(feedback.render(display, stats=display_stats), native_frame, captured, count):
                             return 0
                         diagnostic.key(preview.last_key, decoder, time.monotonic())
     except KeyboardInterrupt:

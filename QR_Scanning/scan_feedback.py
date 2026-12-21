@@ -139,8 +139,10 @@ class ScanFeedback:
             cv2.putText(canvas, line, (16,height+68+i*(44 if text_scale > 1 else 29)),
                         cv2.FONT_HERSHEY_SIMPLEX, text_scale, (245,245,245), 2 if text_scale>1 else 1, cv2.LINE_AA)
         info = f'Content page {page+1}/{pages} | ' if pages > 1 else ''
-        if stats:
+        if stats and width >= 760:
             info += f'Camera {stats.get("delivered_fps",0):.1f} FPS | decode {stats.get("decode_ms",0):.0f} ms | '
+        if width < 500:
+            info = ''
         info += 'Q / Esc: quit'
         cv2.putText(canvas, info, (16,height+157), cv2.FONT_HERSHEY_SIMPLEX, .48, (170,180,180), 1, cv2.LINE_AA)
         return canvas

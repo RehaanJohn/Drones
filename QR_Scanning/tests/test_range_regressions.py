@@ -88,10 +88,35 @@ class RangeRegressionTests(unittest.TestCase):
         original_read = engine.tracker._read
         def read(view, *args, **kwargs):
             return [] if view.shape == image.shape else original_read(view, *args, **kwargs)
-        with patch.object(engine.tracker, '_read', side_effect=read):
+        # Exercise the contour fallback even if the grid sampler can read this target.
+        with patch.object(engine.tracker, '_read', side_effect=read), \
+                patch.object(engine.tracker, 'read_distant', return_value=[]):
             observations = engine.observe(image, 1, 1)
         self.assertTrue(any(o['confirmed'] and o['payload'] == payload and
                             o['method'] == 'recovery/finder-pattern' for o in observations))
+
+    @unittest.skipIf(scanner.zxingcpp is None, 'ZXing required for grid recovery')
+    def test_distant_grid_uses_current_pixels_and_maps_back_to_frame(self):
+        engine = realtime.RecoveryScanner({'budget_ms': 1000})
+        for payload in ('07', 'A-B', '938'):
+            with self.subTest(payload=payload):
+                image = np.full((360, 640), 63, np.uint8)
+                qr = cv2.QRCodeEncoder_create().encode(payload)
+                source = cv2.resize(qr, None, fx=12, fy=12, interpolation=cv2.INTER_NEAREST)
+                image[70:103, 380:413] = cv2.resize(source, (33, 33), interpolation=cv2.INTER_AREA)
+                engine.reset()
+                with patch.object(engine.tracker, '_read', return_value=[]):
+                    observations = engine.observe(image, 1, 1)
+                self.assertEqual([o['payload'] for o in observations if o['confirmed']], [payload])
+                self.assertEqual(observations[0]['method'], 'recovery/distant')
+                np.testing.assert_allclose(np.mean(observations[0]['corners'], axis=0), [396, 86], atol=1)
+        # Three finders alone must never count as a decode.
+        image.fill(200)
+        for x, y in ((70, 70), (98, 70), (70, 98)):
+            image[y:y+14, x:x+14] = 0
+            image[y+2:y+12, x+2:x+12] = 255
+            image[y+4:y+10, x+4:x+10] = 0
+        self.assertEqual(engine.tracker.read_distant(image, time.perf_counter()+1), [])
 
     def test_fast_full_frame_fallback_reads_nearby_rotated_code_without_candidates(self):
         engine = realtime.FastScanner({})

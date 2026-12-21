@@ -331,6 +331,15 @@ class RecoveryScanner:
             method_ms['candidate_recovery'] = (time.perf_counter()-before)*1000
             for text, points in found:
                 tracker._record(text, points, 'recovery/candidate/enhanced', gray, frame_id, stamp, captured_at)
+        # Also check halfway between overviews on a fresh frame. Keep the
+        # scheduled tile read above and never resample a historical retry.
+        distant_due = kind == 'overview' or (kind == 'tile' and self.job % 8 == 4)
+        if distant_due and not found and self.model is None:
+            before = time.perf_counter()
+            found = tracker.read_distant(gray, began + tracker.budget * .65)
+            method_ms['distant'] = (time.perf_counter()-before)*1000
+            for text, points in found:
+                tracker._record(text, points, 'recovery/distant', gray, frame_id, stamp, captured_at)
         if kind == 'overview' and not found and self.model is None:
             before = time.perf_counter()
             for index, points in enumerate(finder_pattern_regions(gray, tracker.finder.max_candidates)):

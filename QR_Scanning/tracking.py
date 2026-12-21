@@ -146,16 +146,21 @@ class CandidateFinder:
         self.min_px, self.min_score = min_px, min_score
         self.kernel = np.ones((3, 3), np.uint8)
 
-    def find(self, gray, contrast_fraction=.4):
-        if self.max_candidates == 0:
-            return []
+    def edge_scores(self, gray):
         h, w = gray.shape[:2]
         bw, bh = max(1, w // self.block), max(1, h // self.block)
         gx = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)
         ex = cv2.resize(cv2.convertScaleAbs(gx, alpha=.25), (bw, bh), interpolation=cv2.INTER_AREA)
         ey = cv2.resize(cv2.convertScaleAbs(gy, alpha=.25), (bw, bh), interpolation=cv2.INTER_AREA)
-        score = np.minimum(ex, ey)
+        return np.minimum(ex, ey)
+
+    def find(self, gray, contrast_fraction=.4):
+        if self.max_candidates == 0:
+            return []
+        h, w = gray.shape[:2]
+        score = self.edge_scores(gray)
+        bh, bw = score.shape
         # A distant symbol may occupy far less than 0.3% of the frame. Estimate
         # contrast from active cells, not a percentile dominated by empty sky/paper.
         active = score[score >= self.min_score]
@@ -430,6 +435,16 @@ class TrackingDecoder:
             return [(text, points.reshape(-1, 2)[:4].astype(np.float32))]
         return []
 
+    def read_distant(self, gray, deadline):
+        if not self.owner.use_zxing or not self.finder.max_candidates or min(gray.shape) < 32:
+            return []
+        if __package__:
+            from .distant import recover_small_qr
+        else:
+            from distant import recover_small_qr
+        return recover_small_qr(gray, self.finder.edge_scores(gray), self.zxing,
+                                self.finder.max_candidates, deadline)
+
     def _read_wechat(self, image, scale=1.0):
         self.owner.detector.setScaleFactor(scale)
         texts, corners = self.owner.detector.detectAndDecode(image)
@@ -643,6 +658,9 @@ class TrackingDecoder:
             found = self._read(gray, downscale=True)
             self.full_ms = .7 * self.full_ms + .3 * (time.perf_counter() - began) * 1000
             method = 'full'
+            if not found and time.perf_counter() < deadline:
+                method = 'full/distant'
+                found = self.read_distant(gray, deadline)
             if not found and (not self.owner.use_zxing or time.perf_counter() < deadline):
                 method = 'full/wechat'
                 found = self._read_wechat(gray, min(1., self.owner.tile_size / max(gray.shape)))
